@@ -15,10 +15,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-try:  # Optional; the universal parser already uses numpy when available.
-    import numpy as _np
-except Exception:  # pragma: no cover
-    _np = None
+import mtk_roots
 
 
 SCS_KHZ = {0: 15, 1: 30, 2: 60, 3: 120, 4: 240}
@@ -44,32 +41,6 @@ class SecondaryProfile:
     roots: dict
 
 
-def _u32(buf, off):
-    return struct.unpack_from("<I", buf, off)[0]
-
-
-def _runtime_ptr(value, alias):
-    return value - alias if alias and value >= alias else value
-
-
-def _read_ptr_array(im, ptr, *, alias, max_count):
-    """Read a zero-terminated pointer array wholly contained by ``im``."""
-    raw = _runtime_ptr(ptr, alias)
-    off = raw - im.relocation
-    if off < im.source_offset or off + 4 > im.end_source:
-        return None
-    out = []
-    for i in range(max_count):
-        pos = off + i * 4
-        if pos + 4 > im.end_source:
-            return None
-        value = _u32(im.drdi, pos)
-        if value == 0:
-            return out
-        out.append(value)
-    return None
-
-
 def _weight(band, cls, generic):
     if band >= 257:
         return FR2_WEIGHT.get(cls, 0)
@@ -81,37 +52,11 @@ class _Decoder:
         self.loader = loader
         self.bank = bank
         self.reporter = reporter
-        self.alias = int(getattr(loader, "ALIAS", 0x60000000))
         self.images = {im.profile: im for im in bank.images}
         self.generic_nr_weight = tuple(loader.tables.nr_weights)
         self.lte_band_map = tuple(loader.tables.lte_band_map)
         self.bw = tuple(loader.tables.bw)
         self._desc_cache = {}
-
-    def _candidate_values(self):
-        """ROM words that can point into this bank (small, bounded search set)."""
-        lo = self.bank.bank_va
-        hi = lo + max(im.length for im in self.images.values())
-        alo, ahi = lo + self.alias, hi + self.alias
-        if _np is not None:
-            words = _np.frombuffer(self.loader.rom,
-                                   dtype="<u4", count=len(self.loader.rom) // 4)
-            # Tensor images normally store all DRDI references with the
-            # 0x60000000 alias.  Prefer that compact set; fall back to raw
-            # runtime addresses for firmware that omits the alias entirely.
-            aliased = words[(words >= alo) & (words < ahi)]
-            if len(aliased):
-                return sorted(set(int(x) for x in aliased))
-            return sorted(set(int(x) for x in words[(words >= lo) & (words < hi)]))
-        vals = set()
-        raw_vals = set()
-        for off in range(0, len(self.loader.rom) - 3, 4):
-            value = _u32(self.loader.rom, off)
-            if alo <= value < ahi:
-                vals.add(value)
-            elif lo <= value < hi:
-                raw_vals.add(value)
-        return sorted(vals or raw_vals)
 
     def _decode_desc(self, im, ptr, nr):
         key = (im.profile, ptr, nr)
@@ -174,59 +119,42 @@ class _Decoder:
             return None
         return {"ptr": ptr, "meta0": meta0, "meta1": meta1, "lte": lte, "nr": nr}
 
-    def _candidate_roots(self, values):
-        found = {}
-        for profile, im in self.images.items():
-            best = None
-            for root in values:
-                pointers = _read_ptr_array(im, root, alias=self.alias, max_count=100000)
-                # A secondary capability root is a large array.  This excludes
-                # feature arrays and incidental pointer lists early.
-                if not pointers or len(pointers) < 32:
-                    continue
-                sample = pointers[: min(128, len(pointers))]
-                if any(self._candidate_shape(im, p) is None for p in sample):
-                    continue
+    def _roots(self):
+        """The candidate root vector and the two feature root vectors."""
+        images, size = self.bank.images, len(self.bw)
+        candidates, features = [], []
+        for vector in mtk_roots.find_root_vectors(self.loader.index, images):
+            shapes = []
+            for im, pointers in zip(images, vector.lists):
                 decoded = []
-                for p in pointers:
-                    shape = self._candidate_shape(im, p)
+                for ptr in pointers:
+                    shape = self._candidate_shape(im, ptr)
                     if shape is None:
-                        decoded = []
                         break
                     decoded.append(shape)
-                if decoded and (best is None or len(decoded) > len(best[1])):
-                    best = (root, decoded)
-            if best is not None:
-                found[profile] = best
-        return found
-
-    def _feature_roots(self, values):
-        found = {}
-        for profile, im in self.images.items():
-            choices = []
-            for root in values:
-                pointers = _read_ptr_array(im, root, alias=self.alias, max_count=128)
-                if not pointers or not (8 <= len(pointers) <= 64):
-                    continue
-                rows = []
-                for p in pointers:
-                    off = im.resolve(p, 3)
-                    if off is None:
-                        rows = []
-                        break
-                    status, bw, bw90 = im.drdi[off:off + 3]
-                    # Unsupported feature objects conventionally carry a
-                    # sentinel BW index, so only supported rows use the ROM
-                    # dictionary domain check.
-                    if status not in (0, 1, 2, 3) or (status != 3 and bw >= len(self.bw)):
-                        rows = []
-                        break
-                    rows.append((status, bw, int(bool(bw90))))
-                if rows:
-                    choices.append((root, rows))
-            if choices:
-                found[profile] = choices
-        return found
+                if len(decoded) != len(pointers):
+                    break
+                shapes.append(decoded)
+            if len(shapes) == len(images):
+                candidates.append((vector, shapes))
+                continue
+            tables = []
+            for im, pointers in zip(images, vector.lists):
+                rows = [tuple(im.read(p, 3) or (9, 0, 0)) for p in pointers]
+                # Entry 0 is "unsupported" and names the size of the bandwidth enum.
+                if (rows[0][:2] != (3, size)
+                        or any(st > 3 or (st != 3 and bw >= size) for st, bw, _ in rows)):
+                    break
+                tables.append(rows)
+            if len(tables) == len(images):
+                features.append((vector, tables))
+        for found, want, what in ((candidates, 1, "candidate"), (features, 2, "feature")):
+            keep = mtk_roots.single_out([v for v, _ in found])
+            found[:] = [f for f in found if f[0] in keep]
+            if len(found) != want:
+                raise ValueError("expected %d %s root vector(s) in bank %d, found %d"
+                                 % (want, what, self.bank.table_index, len(found)))
+        return candidates[0], features
 
     def _decode_profile(self, im, candidates, dl_features, ul_features):
         combos = []
@@ -301,46 +229,37 @@ class _Decoder:
         return combos, single_fr2
 
     def decode(self):
-        values = self._candidate_values()
-        roots = self._candidate_roots(values)
-        feature_roots = self._feature_roots(values)
+        (vector, shapes), features = self._roots()
+        # Direction is fixed per build, so it has to close for every profile.
+        closing = []
+        for (dv, dt), (uv, ut) in (features, features[::-1]):
+            decoded = [self._decode_profile(im, c, d, u)
+                       for im, c, d, u in zip(self.bank.images, shapes, dt, ut)]
+            if all(x is not None for x in decoded):
+                closing.append((dv, uv, decoded))
+        if len(closing) != 1:
+            raise ValueError("%d feature-table directions close; expected one" % len(closing))
+        dv, uv, decoded = closing[0]
+        if hasattr(self.loader, "evidence"):
+            self.loader.evidence["bank%d" % self.bank.table_index] = {
+                "status": "proven" if vector.code_refs and dv.code_refs and uv.code_refs else "structural",
+                "basis": "root vectors read from md1rom; every list ends at its zero",
+                "rom_offset": hex(vector.offset), "loaded_by": [hex(x) for x in vector.code_refs],
+                "dl_rom_offset": hex(dv.offset), "ul_rom_offset": hex(uv.offset), "counts": vector.counts}
         results = []
-        for profile, im in self.images.items():
-            if profile not in roots or profile not in feature_roots:
-                continue
-            candidates = roots[profile][1]
-            choices = feature_roots[profile]
-            best = None
-            # There are normally two choices (DL and UL); try both directions
-            # and retain only the one for which all FSC references close.
-            for dl_root, dl in choices:
-                for ul_root, ul in choices:
-                    if dl_root == ul_root:
-                        continue
-                    decoded = self._decode_profile(im, candidates, dl, ul)
-                    if decoded is not None:
-                        combos, excluded = decoded
-                        if best is None or len(combos) > len(best[0]):
-                            best = (combos, excluded, dl_root, ul_root)
-            if best is None:
-                continue
-            combos, excluded, dl_root, ul_root = best
+        for k, (im, (combos, excluded)) in enumerate(zip(self.bank.images, decoded)):
+            word = lambda v: struct.unpack_from("<I", self.loader.rom, v.offset + 4 * k)[0]
             results.append(SecondaryProfile(
                 bank_index=self.bank.table_index, bank_va=self.bank.bank_va,
-                profile=profile, combos=combos, candidate_count=len(candidates),
+                profile=im.profile, combos=combos, candidate_count=len(shapes[k]),
                 expanded_rows=len(combos) + excluded, excluded_single_fr2=excluded,
-                roots={"candidate": roots[profile][0], "dl_features": dl_root,
-                       "ul_features": ul_root}))
+                roots={"candidate": word(vector), "dl_features": word(dv), "ul_features": word(uv)}))
             if self.reporter is not None:
-                self.reporter.info("tensor_secondary_bank",
-                                   "decoded Tensor secondary FR2/NRDC bank",
-                                   bank_index=self.bank.table_index,
-                                   profile=profile,
-                                   candidate_count=len(candidates),
-                                   expanded_rows=len(combos) + excluded,
-                                   exported_rows=len(combos),
-                                   excluded_single_fr2=excluded,
-                                   roots={k: hex(v) for k, v in results[-1].roots.items()})
+                self.reporter.info("tensor_secondary_bank", "decoded Tensor secondary FR2/NRDC bank",
+                                   bank_index=self.bank.table_index, profile=im.profile,
+                                   candidate_count=len(shapes[k]), expanded_rows=len(combos) + excluded,
+                                   exported_rows=len(combos), excluded_single_fr2=excluded,
+                                   roots={n: hex(v) for n, v in results[-1].roots.items()})
         return results
 
 

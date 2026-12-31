@@ -27,18 +27,15 @@ HERE = Path(__file__).resolve().parent
 def _import_shared():
     """Locate the project's shared exporter.
 
-    The exporter is deliberately NOT vendored: mtk_export.py and its b826
-    encoder are the validated rendering path and must stay single-sourced.
-    Search order: MTK_SHARED env var, ./shared, ../parsers/shared, then the
-    repository default.  Fail loudly rather than silently parsing with no
-    ability to export.
+    mtk_export.py sits next to this file and includes the 0xB826 encoder.
+    Search order: this folder, MTK_SHARED env var, ./shared.  Fail loudly
+    rather than silently parsing with no ability to export.
     """
     cands = [HERE]
     env = os.environ.get("MTK_SHARED")
     if env:
         cands.append(Path(env))
-    cands += [HERE / "shared", HERE.parent / "parsers" / "shared",
-              Path(r"D:/MTK/parsers/shared")]
+    cands += [HERE / "shared"]
     tried = []
     for c in cands:
         tried.append(str(c))
@@ -52,11 +49,12 @@ def _import_shared():
 
 export, SHARED = _import_shared()
 
+import mtk_roots
 from mtk_export import write_b0cd_v41
 from mtk_tensor_secondary import decode_tensor_secondary
 from mtk_trace import write_trace
 
-VERSION = "0.5-universal"
+VERSION = "0.7-roots"
 
 U32 = struct.Struct("<I")
 D16 = struct.Struct("<IIII")
@@ -91,18 +89,13 @@ BANDMAP_PREFIX = bytes(list(range(49)) + list(range(65, 72)))
 BANDMAP_LEN = 96
 MAX_CLASS_WEIGHT = 32        # no observed class aggregates more than 32 carriers
 MAX_LTE_BAND = 90            # highest real entry in every observed band map
-# Entry 0 of a FeatureObj table is an "unsupported" object: mimo_status == 3.
-# This literal is only the modern spelling of it (bandwidth code 0x14 is one
-# past a 20-entry enum); MD800 writes 03 0d 01 instead.  Used as a cheap
-# prefilter for modern bank selection only -- never as the universal anchor.
-FEATURE_SENTINEL = b"\x03\x14\x01"
+ROW_DECODER_REACH = 0x1000   # bytes around the row decoder's bandwidth-enum load
+MIN_UL_CAP_ROWS = 3          # shortest believable per-band uplink cap table
 SCS = {0: 15, 1: 30, 2: 60, 3: 120, 4: 240}
 DL_MIMO = {0: 2, 1: 4, 2: 8}
 UL_MIMO = {0: 1, 1: 2, 2: 4}
 LTE_UL_ABSENT = 6
 NR_UL_ABSENT_CANON = 0x1C    # value the shared exporter expects; see RomTables.nr_ul_absent
-VA_LO = 0x60000000           # DRDI runtime address window (all solved devices)
-VA_HI = 0x80000000
 SUPPORTED_BAND_SLOTS = 40
 SUPPORTED_BAND_PAD = 0xFFFD
 
@@ -186,6 +179,13 @@ class RomTables:
     band_map_off: int
     bw_family: str = "modern20"
     band_map_off_alternatives: tuple[int, ...] = ()
+    ul_caps: tuple[tuple[int, int], ...] = ()      # (NR band, highest uplink MHz)
+    ul_caps_off: Optional[int] = None
+    ul_caps_loaded_by: tuple[int, ...] = ()
+
+    def uplink_mhz(self, band: int, code: int) -> int:
+        """Uplink bandwidth after the per-band cap the row decoder applies."""
+        return min(self.bw[code], dict(self.ul_caps).get(band, self.bw[code]))
 
     @property
     def nr_ul_absent(self) -> frozenset:
@@ -209,14 +209,20 @@ class RomTables:
         d["nr_ul_absent_low_values"] = sorted(v for v in self.nr_ul_absent if v < 64)[:12]
         for k in ("bw_off", "nr_weights_off", "lte_weights_off", "band_map_off"):
             d[k] = hex(d[k])
+        d["ul_caps_off"] = None if self.ul_caps_off is None else hex(self.ul_caps_off)
+        d["ul_caps_loaded_by"] = [hex(x) for x in self.ul_caps_loaded_by]
         d["band_map_off_alternatives"] = [hex(x) for x in self.band_map_off_alternatives]
         return d
 
 
-def _bw_sites(rom: bytes) -> list:
-    """Locate every occurrence of a known bandwidth enum family."""
+def _bw_sites(rom: bytes, family: Optional[str] = None) -> list:
+    """Locate every occurrence of a known bandwidth enum family.
+
+    NR15 images may also carry the plain 14-entry list for other uses, so the
+    NR15 loader names the family it needs instead of taking what turns up first.
+    """
     out = []
-    for fam, tbl in BW_FAMILIES.items():
+    for fam, tbl in (() if family == "nr15_13" else BW_FAMILIES.items()):
         pat = struct.pack("<%dH" % len(tbl), *tbl)
         for o in find_all(rom, pat):
             # A short family must be terminated, otherwise we would clip a
@@ -277,9 +283,73 @@ def _band_map_sites(rom: bytes) -> list:
     return out
 
 
-def discover_rom_tables(rom: bytes, rep: Reporter) -> RomTables:
-    """Discover and validate the ROM dictionaries without device offsets."""
-    bws = _bw_sites(rom)
+def _loaded(index, sites, offset=lambda s: s):
+    """Copies that modem code loads outrank copies nothing is seen to load."""
+    return [s for s in sites if index.code_refs(offset(s))] or list(sites)
+
+
+def _agreed_nr_weights(rom: bytes, sites) -> tuple:
+    """Weights every loaded copy agrees on; a class past the first disagreement
+    has no proven carrier count, so a row that uses it will not decode."""
+    copies = [_read_nr_weights(rom, o) for o in sites]
+    out = []
+    for column in zip(*copies):
+        if len(set(column)) > 1:
+            break
+        out.append(column[0])
+    return tuple(out)
+
+
+def _usable_band_map(raw: bytes) -> tuple:
+    """Slots above MAX_LTE_BAND are reserved markers (252..255), not bands."""
+    return tuple(b if b <= MAX_LTE_BAND else 0 for b in raw)
+
+
+def _read_ul_caps(rom: bytes, off: int, bw) -> tuple:
+    """Rows of {u16 band, u16 bandwidth code, u16 MHz} whose code and MHz agree."""
+    rows = []
+    while off + 6 <= len(rom):
+        band, code, mhz = struct.unpack_from("<3H", rom, off)
+        if not (rows[-1][0] if rows else 0) < band <= 512 or code >= len(bw):
+            break
+        if bw[code] != mhz:
+            if len(rows) >= MIN_UL_CAP_ROWS:
+                raise UniversalError("uplink bandwidth cap at %#x: n%d says %d MHz but its code means %d MHz"
+                                     % (off, band, mhz, bw[code]))
+            break
+        rows.append((band, mhz))
+        off += 6
+    return tuple(rows)
+
+
+def discover_uplink_caps(rom: bytes, index, bw, bw_offsets, weight_offsets) -> tuple:
+    """(rows, md1rom offset, loading instructions) of the per-band uplink cap.
+
+    The row decoder copies a carrier's uplink bandwidth from the feature table
+    and then lowers it to this table's value. The table is taken from that code:
+    it has to be loaded next to both the bandwidth enum and the class weights.
+    """
+    found = {}
+    for site in {s for off in bw_offsets for s in index.table_loads(off)}:
+        near = index.loads_near(site, ROW_DECODER_REACH)
+        if not any(off in near for off in weight_offsets):
+            continue
+        for off, sites in near.items():
+            rows = _read_ul_caps(rom, off, bw)
+            if len(rows) >= MIN_UL_CAP_ROWS:
+                found.setdefault(off, (rows, set()))[1].update(sites)
+    if len(found) > 1:
+        raise UniversalError("more than one uplink bandwidth cap table is loaded by the row decoder: "
+                             + ", ".join(map(hex, sorted(found))))
+    for off, (rows, sites) in found.items():
+        return rows, off, tuple(sorted(sites))
+    return (), None, ()
+
+
+def discover_rom_tables(rom: bytes, rep: Reporter, index=None, family=None) -> RomTables:
+    """Read the ROM dictionaries; where copies disagree, the code decides."""
+    index = index or mtk_roots.RomIndex(rom)
+    bws = _loaded(index, _bw_sites(rom, family), lambda s: s[1])
     if not bws:
         raise UniversalError(
             "no known MTK bandwidth enum found in md1rom. Known families: "
@@ -292,71 +362,36 @@ def discover_rom_tables(rom: bytes, rep: Reporter) -> RomTables:
     maps = _band_map_sites(rom)
     if not maps:
         raise UniversalError("no validated 96-byte LTE internal-band map found in md1rom")
-    ltes = _lte_weight_sites(rom)
-    nrs = set(find_all(rom, NR_WEIGHT_PREFIX))
+    ltes = _loaded(index, _lte_weight_sites(rom))
+    if not ltes:
+        raise UniversalError("no validated LTE class-weight table found in md1rom")
+    nrs = _loaded(index, find_all(rom, NR_WEIGHT_PREFIX))
     if not nrs:
         raise UniversalError("NR class-weight prefix 1,2,2,3,4,2,3,4,5,6,7,8 not found in md1rom")
 
-    # Pick the bandwidth site whose surroundings resolve into a complete,
-    # self-consistent dictionary.  Distance is only a tiebreak, never a gate:
-    # the observed enum-to-map distance ranges from 0x378 to 0xe93c.
-    errors = []
-    for fam, bw_off, tbl in bws:
-        bw_end = bw_off + 2 * len(tbl)
-        # NR weights sit immediately after the enum on Tensor/Oppo/17T-Pro, or
-        # eight bytes past a detached LTE table on 17T/Poco/Samsung/MD800.
-        nr_off = None
-        adj = [l for l in ltes if (l + 8) in nrs]
-        if bw_end in nrs:
-            nr_off = bw_end
-        elif len(adj) == 1:
-            nr_off = adj[0] + 8
-        elif len(nrs) == 1:
-            nr_off = next(iter(nrs))
-        elif adj:
-            nr_off = min(adj, key=lambda l: abs(l - bw_off)) + 8
-        if nr_off is None:
-            errors.append("%s@%#x: could not disambiguate %d NR class-weight candidates"
-                          % (fam, bw_off, len(nrs)))
-            continue
-        if (nr_off - 8) in ltes:
-            lte_off = nr_off - 8
-        elif len(ltes) == 1:
-            lte_off = ltes[0]
-        elif ltes:
-            lte_off = min(ltes, key=lambda o: abs(o - bw_off))
-        else:
-            errors.append("%s@%#x: no validated LTE class-weight table" % (fam, bw_off))
-            continue
-
-        nrw = _read_nr_weights(rom, nr_off)
-        ltew = tuple(rom[lte_off:lte_off + 6])
-        bw = tuple(FEATURE_BW.get(fam, tbl))
-        if len(nrw) < len(NR_WEIGHT_PREFIX) or nrw[:len(NR_WEIGHT_PREFIX)] != tuple(NR_WEIGHT_PREFIX):
-            errors.append("%s@%#x: NR weights failed prefix validation: %s" % (fam, bw_off, nrw[:16]))
-            continue
-        if ltew != LTE_WEIGHTS_EXPECTED:
-            errors.append("%s@%#x: LTE class weights invalid: %s" % (fam, bw_off, ltew))
-            continue
-
-        # Band map: prefer the copy nearest the enum.  The copies are NOT
-        # identical -- on Xiaomi 17T the far copy stores 252..255 where the
-        # near copy stores 0 at indices 56..59, and 252..255 are reserved
-        # markers rather than bands.  The near copy keeps those slots
-        # rejectable; MAX_LTE_BAND rejects them either way.
-        ordered = sorted(maps, key=lambda o: abs(o - bw_off))
-        map_off = ordered[0]
-        bandmap = tuple(rom[map_off:map_off + BANDMAP_LEN])
-
-        rep.info("rom_tables", "discovered and validated ROM dictionaries",
-                 bw_family=fam, bw_entries=len(bw), bw_off=hex(bw_off),
-                 nr_weights_off=hex(nr_off), lte_weights_off=hex(lte_off),
-                 band_map_off=hex(map_off), nr_class_table_len=len(nrw),
-                 band_map_alternatives=[hex(o) for o in ordered[1:]],
-                 enum_to_map_distance=hex(abs(map_off - bw_off)))
-        return RomTables(bw, nrw, ltew, bandmap, bw_off, nr_off, lte_off, map_off,
-                         bw_family=fam, band_map_off_alternatives=tuple(ordered[1:]))
-    raise UniversalError("no bandwidth-enum site produced a complete dictionary: " + "; ".join(errors))
+    fam, bw_off, tbl = bws[0]
+    bw = tuple(FEATURE_BW.get(fam, tbl))
+    nrw = _agreed_nr_weights(rom, nrs)
+    # Copies differ only in how they fill reserved slots; a difference in a
+    # usable slot would rename bands, so it is a refusal and not a preference.
+    bandmaps = {_usable_band_map(rom[o:o + BANDMAP_LEN]) for o in maps}
+    if len(bandmaps) > 1:
+        raise UniversalError("md1rom holds LTE band maps that disagree on real bands: "
+                             + ", ".join(map(hex, maps)))
+    rep.info("rom_tables", "read the ROM dictionaries", bw_family=fam, bw_entries=len(bw),
+             bw_off=hex(bw_off), bw_loaded_by=[hex(x) for x in index.code_refs(bw_off)],
+             nr_weights=[hex(o) for o in nrs], lte_weights=[hex(o) for o in ltes],
+             band_maps=[hex(o) for o in maps], nr_class_table_len=len(nrw))
+    caps, caps_off, caps_sites = discover_uplink_caps(rom, index, bw, [o for _, o, _ in bws], nrs)
+    if caps:
+        rep.info("uplink_caps", "read the per-band uplink bandwidth cap", rom_offset=hex(caps_off),
+                 mhz={"n%d" % b: m for b, m in caps})
+    elif fam == "modern20":
+        rep.warn("uplink_caps", "no uplink bandwidth cap table found next to the row decoder; "
+                    "uplink bandwidths are exported as stored and may be too high on a few bands")
+    return RomTables(bw, nrw, LTE_WEIGHTS_EXPECTED, bandmaps.pop(), bw_off, nrs[0], ltes[0], maps[0],
+                     bw_family=fam, band_map_off_alternatives=tuple(maps[1:]),
+                     ul_caps=caps, ul_caps_off=caps_off, ul_caps_loaded_by=caps_sites)
 
 
 @dataclass
@@ -369,12 +404,6 @@ class Image:
     drdi: bytes
     label: str = ""
     alias: int = 0
-    # Set by loaders that already know where a profile's CandidateNode pointer
-    # array lives (the flat/legacy loader derives it while proving the image's
-    # relocation).  It is a hint only: every pointer in it is still validated
-    # and the run is still trimmed to its maximal fully-valid subrun.
-    candidate_hint: Optional[tuple] = None
-
     @property
     def end_source(self) -> int:
         return self.source_offset + self.length
@@ -432,26 +461,37 @@ class Bank:
 
 class BaseLoader:
     name = "base"
+    bw_family: Optional[str] = None      # set by a loader that needs one enum format
     def __init__(self, rom: bytes, drdi: bytes, rep: Reporter):
         self.rom, self.drdi, self.rep = rom, drdi, rep
-        self.tables = discover_rom_tables(rom, rep)
+        self.index = mtk_roots.RomIndex(rom)
+        self.tables = discover_rom_tables(rom, rep, self.index, self.bw_family)
         self.banks: list[Bank] = []
-        self._candidate_arrays = {}
+        # stage -> {"status", "basis", ...}: how each table was found. Written
+        # to report.json so a reader can see what a result rests on.
+        self.evidence: dict[str, dict] = {}
 
     def list_banks(self) -> list[Bank]:
         return self.banks
 
+    def capability(self) -> "CapabilityRoots":
+        if not hasattr(self, "_capability"):
+            self._capability = locate_candidates(self, self.rep)
+        return self._capability
+
     def capability_bank(self) -> Bank:
-        raise NotImplementedError
+        return self.capability().bank
 
     def lte_tables(self, cap: Bank, rep: Reporter):
-        """Return (bank, {profile: [Combo]}) for the LTE CA namespace.
+        """Return (bank, {profile: [Combo]}) for the LTE CA namespace."""
+        if not hasattr(self, "_lte"):
+            self._lte = locate_lte(self, rep)
+        return self._lte
 
-        Container-specific, like everything else a loader owns: the grid and
-        CDF families store contiguous 32-byte rows in a sibling bank, the flat
-        family stores a pointer array of row objects.
-        """
-        return choose_lte_bank(self, cap, rep)
+    def lte_rows(self, bank: Bank) -> dict:
+        """LTE CA rows physically stored in ``bank`` (empty for any other bank)."""
+        lte_bank, rows = self.lte_tables(self.capability_bank(), self.rep)
+        return rows if lte_bank is bank else {}
 
 
 def discover_supported_band_list(loader: BaseLoader, bank: Optional[Bank],
@@ -597,141 +637,52 @@ def write_supported_bands(support: dict, out_dir: Path, stem: str) -> Optional[P
 
 
 class GridLoader(BaseLoader):
-    """Modern {source_field, bank_va, bank_len} 12-byte descriptor matrix."""
+    """md1drdi mounted through the {source, runtime VA, length} table in md1rom."""
     name = "grid"
 
-    def __init__(self, rom: bytes, drdi: bytes, rep: Reporter, *, descriptor_hits=None):
+    def __init__(self, rom: bytes, drdi: bytes, rep: Reporter):
         super().__init__(rom, drdi, rep)
-        self._discover(descriptor_hits)
+        self._mount()
 
-    @staticmethod
-    def descriptor_hits(rom: bytes, drdi: bytes) -> list:
-        """Scan aligned descriptors once, without copying the ROM.
-
-        Both implementations include a descriptor ending exactly at EOF and
-        ignore an incomplete trailing word. Numpy only prefilters; the bounds
-        and runtime-address requirements are the same as the scalar scanner.
-        """
-        if np is not None:
-            words = np.frombuffer(rom, dtype="<u4", count=len(rom) // 4)
-            if len(words) < 3:
-                return []
-            sf, va, ln = words[:-2], words[1:-1], words[2:]
-            src = sf & 0x0FFFFFFF
-            valid = ((sf >> 28 == 3) & (ln >= 0x10) & (ln <= 0x800000)
-                     & (src + np.minimum(ln, 0x800001) <= len(drdi))
-                     & (va >= VA_LO) & (va < VA_HI))
-            return [(int(i) * 4, int(src[i]), int(va[i]), int(ln[i]))
-                    for i in np.flatnonzero(valid)]
-        hits = []
-        for off in range(0, len(rom) - 11, 4):
-            sf, va, ln = struct.unpack_from("<III", rom, off)
-            src = sf & 0x0FFFFFFF
-            if ((sf >> 28) == 3 and 0x10 <= ln <= 0x800000
-                    and src + ln <= len(drdi) and VA_LO <= va < VA_HI):
-                hits.append((off, src, va, ln))
-        return hits
-
-    @staticmethod
-    def _dense_score(hits) -> int:
-        last = -100
-        run = best = 0
-        for off, *_ in hits:
-            run = run + 1 if off - last <= 0x40 else 1
-            best = max(best, run)
-            last = off
-        return best
-
-    @staticmethod
-    def probe(rom: bytes, drdi: bytes) -> int:
-        return GridLoader._dense_score(GridLoader.descriptor_hits(rom, drdi))
-
-    def _discover(self, descriptor_hits=None):
-        raw = (self.descriptor_hits(self.rom, self.drdi)
-               if descriptor_hits is None else descriptor_hits)
-        if not raw:
-            raise UniversalError("no modern bank descriptors found")
-        # Dense cluster: real table is 12-byte-stride but small gaps can exist in false scans.
-        clusters, cur = [], [raw[0]]
-        for a, b in zip(raw, raw[1:]):
-            if 0 < b[0] - a[0] <= 0x40:
-                cur.append(b)
-            else:
-                if len(cur) >= 4:
-                    clusters.append(cur)
-                cur = [b]
-        if len(cur) >= 4:
-            clusters.append(cur)
-        if not clusters:
-            raise UniversalError("raw bank-descriptor hits did not form a coherent table")
-        table = max(clusters, key=len)
-        # Require a uniform matrix: each distinct bank VA has same declared column count.
-        by_va: dict[int, list] = defaultdict(list)
-        for x in table:
-            by_va[x[2]].append(x)
-        counts = Counter(len(v) for v in by_va.values())
-        col_count, freq = counts.most_common(1)[0]
-        coherent = {va: xs for va, xs in by_va.items() if len(xs) == col_count}
-        if len(coherent) < 1:
-            raise UniversalError("descriptor table does not contain a coherent bank/profile matrix")
-
-        self.descriptor_table_off = table[0][0]
-        self.columns = col_count
+    def _mount(self, base: Optional[int] = None):
+        tables = mtk_roots.find_mount_tables(self.index, self.drdi)
+        if base is not None:
+            tables = [t for t in tables if t.base == base]
+        if not tables:
+            raise UniversalError("no md1rom mount table tiles this md1drdi; the two parts may come "
+                                 "from different builds, or this container type is not known yet")
+        if len({(t.columns, t.banks) for t in tables}) > 1:
+            raise UniversalError("md1rom holds conflicting mount tables at "
+                                 + ", ".join(hex(t.offset) for t in tables))
+        table = tables[0]
+        self.descriptor_table_off, self.columns = table.offset, table.columns
         self.banks = []
-        for bi, (va, xs) in enumerate(sorted(coherent.items(), key=lambda kv: min(x[0] for x in kv[1]))):
-            xs = sorted(xs, key=lambda x: x[0])
-            images = []
-            seen_stub = False
-            for pi, (_ro, src, _va, ln) in enumerate(xs):
-                if ln <= 0x40:
-                    seen_stub = True
+        for bi, (va, columns) in enumerate(table.banks):
+            images, stub = [], None
+            for pi, (src, ln) in enumerate(columns):
+                if mtk_roots.is_stub(self.drdi, src, ln):
+                    stub = pi if stub is None else stub
                     continue
-                if seen_stub:
-                    # Live profiles are a contiguous prefix by observed MTK contract.
-                    raise UniversalError(f"bank {va:#x} has live profile {pi} after a stub; descriptor geometry is likely wrong")
+                if stub is not None:
+                    # Root vectors are indexed by column, so a gap would shift them.
+                    raise UniversalError(f"bank {bi} has a live profile {pi} after unused column {stub}")
                 images.append(Image(va, pi, src, ln, va - src, self.drdi,
                                     label=f"bank{bi}/profile{pi}"))
             self.banks.append(Bank(va, images, bi))
-        self.rep.info("grid_loader", "discovered bank/profile descriptor matrix",
-                      descriptor_table_off=hex(self.descriptor_table_off), columns=self.columns,
+        self.evidence["container"] = {
+            "status": "proven", "basis": "md1rom mount table tiles md1drdi without a gap",
+            "rom_offset": hex(table.offset), "banks": len(self.banks), "columns": table.columns,
+            "source_base": hex(table.base), "tiled_bytes": table.covered,
+            "trailing_bytes": len(self.drdi) - table.covered}
+        self.rep.info("grid_loader", "read the bank/profile mount table",
+                      descriptor_table_off=hex(table.offset), columns=table.columns,
                       banks=len(self.banks), live_counts=[len(b.images) for b in self.banks])
-
-    def capability_bank(self) -> Bank:
-        if hasattr(self, "_capability_bank"):
-            return self._capability_bank
-        candidates = []
-        for b in self.banks:
-            if not b.images:
-                continue
-            sent = 0
-            for im in b.images:
-                sent += self.drdi.count(FEATURE_SENTINEL, im.source_offset, im.end_source)
-            avg = sum(i.length for i in b.images) / len(b.images)
-            candidates.append((avg, sent, b))
-        parser = GrammarParser(self, self.rep)
-        # Preserve the existing ranking as a search order, but require grammar
-        # evidence before accepting it. A sentinel is not a container contract;
-        # try banks without it too if none of the preferred banks validate.
-        for avg, sent, b in sorted(candidates, key=lambda t: (bool(t[1]), t[0], t[1]), reverse=True):
-            for im in b.images:
-                try:
-                    _, _, info = parser.find_candidate_array(im)
-                except UniversalError:
-                    continue
-                self._capability_bank = b
-                self.rep.info("capability_bank", "selected grid capability bank by CandidateNode validation",
-                              bank_va=hex(b.bank_va), live_profiles=len(b.images), sentinel_hits=sent,
-                              average_live_length=int(avg), proof_profile=im.profile,
-                              proof_candidate_count=info["count"])
-                return b
-            self.rep.info("capability_bank_rejected", "bank has no validated CandidateNode array",
-                          bank_va=hex(b.bank_va), sentinel_hits=sent)
-        raise UniversalError("no live grid bank contains a structurally valid CandidateNode array")
 
 
 class Nr15Loader(BaseLoader):
     """Older plain-offset grids with ROM roots and NR15 MIMO descriptors."""
     name = "nr15"
+    bw_family = "nr15_13"
 
     @staticmethod
     def probe(rom: bytes, drdi: bytes) -> bool:
@@ -748,27 +699,11 @@ class Nr15Loader(BaseLoader):
     def __init__(self, rom: bytes, drdi: bytes, rep: Reporter):
         import mtk_nr15
         super().__init__(rom, drdi, rep)
-        if self.tables.bw_family != "nr15_13":
-            raise UniversalError("NR15 loader requires the indexed 13-entry bandwidth enum")
         try:
             _, source = mtk_nr15.header_geometry(rom, drdi)
         except ValueError as e:
             raise UniversalError(str(e)) from e
-        hits = []
-        if np is not None:
-            words = np.frombuffer(rom, dtype="<u4", count=len(rom)//4)
-            sf, va, ln = words[:-2].astype("<u8"), words[1:-1], words[2:]
-            mask = ((sf >= source) & (sf + ln <= source + len(drdi))
-                    & (ln >= 0x10) & (ln <= 0x800000) & (va >= VA_LO) & (va < VA_HI))
-            hits = [(int(i)*4, int(sf[i])-source, int(va[i]), int(ln[i]))
-                    for i in np.flatnonzero(mask)]
-        else:
-            for off in range(0, len(rom)-11, 4):
-                sf, va, ln = struct.unpack_from("<III", rom, off)
-                if (source <= sf and sf + ln <= source + len(drdi)
-                        and 0x10 <= ln <= 0x800000 and VA_LO <= va < VA_HI):
-                    hits.append((off, sf-source, va, ln))
-        GridLoader._discover(self, hits)
+        GridLoader._mount(self, base=source)
         self.decoder = mtk_nr15.Nr15Decoder(sys.modules[__name__], self)
         rep.info("nr15_loader", "validated CHECK_HEADER-relative grid and older NR grammar",
                  source_offset=hex(source), descriptor_table_off=hex(self.descriptor_table_off))
@@ -841,6 +776,10 @@ class TensorCdfLoader(BaseLoader):
             else: bad+=1
         if bad:
             raise UniversalError(f"CDF SHA-384 validation failed for {bad}/640 slots")
+        self.evidence["container"] = {
+            "status": "proven", "basis": "split-CDF header; all 640 slot SHA-384 digests match",
+            "banks": 10, "columns": 64, "tiled_bytes": self.slot_offsets[-1],
+            "trailing_bytes": len(self.drdi) - self.slot_offsets[-1]}
         self.rep.info("cdf_integrity","validated all split-CDF slot SHA-384 digests",ok=ok,bad=bad)
 
     def _build_banks(self):
@@ -860,274 +799,6 @@ class TensorCdfLoader(BaseLoader):
             banks.append(Bank(va,images,bi))
         self.banks=banks
         self.rep.info("tensor_loader","discovered split-CDF banks/profiles",banks=len(banks),live_counts=[len(b.images) for b in banks],alias=hex(self.ALIAS))
-
-    def capability_bank(self) -> Bank:
-        # Sentinel is a cheap prefilter; CandidateNode structural validity is
-        # the authority.  This avoids choosing a physically larger unrelated CDF
-        # bank that happens to contain the same 3-byte sentinel.
-        parser=GrammarParser(self,self.rep)
-        candidates=[]
-        for b in self.banks:
-            sentinel_images=[]
-            for im in b.images:
-                chunk=self.drdi[im.source_offset:im.end_source]
-                if FEATURE_SENTINEL in chunk:
-                    sentinel_images.append(im)
-            if not sentinel_images:
-                continue
-            best_count=0; proved_profile=None
-            for im in sentinel_images:
-                try:
-                    _o,_rows,info=parser.find_candidate_array(im)
-                    if info["count"]>best_count:
-                        best_count=info["count"]; proved_profile=im.profile
-                except UniversalError:
-                    continue
-            if best_count:
-                avg=sum(i.length for i in b.images)/len(b.images)
-                candidates.append((best_count,avg,b,proved_profile,len(sentinel_images)))
-        if not candidates:
-            raise UniversalError("no CDF bank containing feature sentinels also contains a 100%-valid CandidateNode array")
-        best_count,avg,b,prof,ns=max(candidates,key=lambda x:(x[0],x[1]))
-        self.rep.info("capability_bank","selected CDF capability bank by sentinel + CandidateNode proof",
-                      bank_index=b.table_index,bank_va=hex(b.bank_va),live_profiles=len(b.images),
-                      proof_profile=prof,proof_candidate_count=best_count,sentinel_profiles=ns)
-        return b
-
-
-class FlatLoader(BaseLoader):
-    """MD800-class legacy container: no 12-byte bank descriptor matrix.
-
-    The modern families publish a {source_field, bank_va, bank_len} grid in
-    md1rom, so a loader can read the geometry.  This family publishes nothing
-    comparable; profiles are simply regions of md1drdi, each mounted at its own
-    relocation.  Rather than porting per-firmware roots, the loader recovers the
-    geometry from two facts that hold structurally:
-
-      1. A profile's CandidateNode pointer array is a maximal run of words in
-         the DRDI runtime window, and the node objects it addresses are laid
-         out immediately after it (4-byte bias).  That fixes a *hypothesis*
-
-             relocation = array[0] - (array_off + 4*count + 4)
-
-      2. The hypothesis is accepted only if the shared grammar then closes:
-         the pointers parse as CandidateNodes and the class-weight invariant
-         holds.  A wrong relocation produces essentially zero valid nodes, so
-         this is a proof rather than a fit.
-
-    On the RG620T-EG and VIVO X300 MAX images this recovers exactly the fourteen
-    profile arrays and nothing else, and every recovered runtime address is then
-    independently corroborated against the profile pointer table in md1rom.
-    """
-    name = "flat"
-    MIN_ARRAY = 64
-    SAMPLE = 48
-    SAMPLE_RATE = 0.9
-
-    def __init__(self, rom: bytes, drdi: bytes, rep: Reporter):
-        super().__init__(rom, drdi, rep)
-        self.runs = self._runtime_pointer_runs()
-        self._discover()
-
-    @staticmethod
-    def _runs_from_words(words, minrun: int):
-        if np is None:
-            raise UniversalError("the flat loader needs numpy for whole-image pointer scanning")
-        mask = (words >= VA_LO) & (words < VA_HI)
-        idx = np.flatnonzero(mask)
-        out = []
-        if not len(idx):
-            return out
-        start = prev = int(idx[0])
-        for z in idx[1:]:
-            z = int(z)
-            if z != prev + 1:
-                if prev - start + 1 >= minrun:
-                    out.append((start * 4, prev - start + 1))
-                start = z
-            prev = z
-        if prev - start + 1 >= minrun:
-            out.append((start * 4, prev - start + 1))
-        return out
-
-    def _runtime_pointer_runs(self):
-        w = np.frombuffer(self.drdi[:len(self.drdi) // 4 * 4], dtype="<u4")
-        self._words = w
-        return self._runs_from_words(w, self.MIN_ARRAY)
-
-    def _probe_image(self, reloc: int) -> Image:
-        return Image(bank_va=reloc, profile=-1, source_offset=0, length=len(self.drdi),
-                     relocation=reloc, drdi=self.drdi, label="flat-probe")
-
-    def _hypotheses(self, off: int, n: int):
-        """Relocation hypotheses for one pointer run, cheapest first."""
-        v0 = int(self._words[off // 4])
-        # Nodes immediately follow the array; the 4-byte bias is the observed
-        # packing on every MD800 profile examined.  The no-bias variant is kept
-        # as a second guess so a repack does not silently defeat discovery.
-        for bias in (4, 0):
-            r = v0 - (off + 4 * n + bias)
-            if 0 < r < VA_HI and r + len(self.drdi) < (1 << 32):
-                yield r, bias
-
-    def _discover(self):
-        parser = GrammarParser(self, self.rep)
-        found = []
-        for off, n in self.runs:
-            for reloc, bias in self._hypotheses(off, n):
-                im = self._probe_image(reloc)
-                k = min(n, self.SAMPLE)
-                ok = 0
-                for i in range(k):
-                    if parser.parse_candidate_va(im, int(self._words[off // 4 + i])) is not None:
-                        ok += 1
-                if ok >= k * self.SAMPLE_RATE:
-                    found.append({"array_off": off, "count": n, "relocation": reloc,
-                                  "bias": bias, "sample_ok": ok, "sample": k,
-                                  "array_va": off + reloc})
-                    break
-        if not found:
-            raise UniversalError(
-                "flat loader found no pointer run whose adjacency-derived relocation "
-                "yields structurally valid CandidateNodes (scanned %d runs of >=%d words)"
-                % (len(self.runs), self.MIN_ARRAY))
-
-        order, table_off = self._rom_profile_order([f["array_va"] for f in found])
-        if order:
-            found.sort(key=lambda f: order.get(f["array_va"], 10_000))
-            for f in found:
-                f["profile"] = order.get(f["array_va"])
-        # The ROM table can name the same runtime array twice (two source
-        # regions mounting at one address).  Vendor numbering is kept for
-        # provenance, but the parser needs a unique key per image.
-        used = set()
-        nxt = max([f.get("profile") or 0 for f in found]) + 1
-        for i, f in enumerate(found):
-            f["vendor_profile"] = f.get("profile")
-            v = f.get("profile")
-            if v is None or v in used:
-                v = nxt
-                nxt += 1
-            used.add(v)
-            f["profile"] = v
-
-        images = []
-        for f in found:
-            images.append(Image(bank_va=f["relocation"], profile=f["profile"],
-                                source_offset=0, length=len(self.drdi),
-                                relocation=f["relocation"], drdi=self.drdi,
-                                label="flat/profile%d" % f["profile"],
-                                candidate_hint=(f["array_off"], f["count"])))
-        self.banks = [Bank(min(f["array_va"] for f in found), images, 0)]
-        self.discovery = found
-        self.rom_profile_table_off = table_off
-        self.rep.info("flat_loader", "recovered flat capability profiles by relocation proof",
-                      profiles=len(found), rom_profile_table=hex(table_off) if table_off else None,
-                      corroborated=sum(1 for f in found if order and f["array_va"] in order),
-                      detail=[{"profile": f["profile"], "array_off": hex(f["array_off"]),
-                               "count": f["count"], "relocation": hex(f["relocation"]),
-                               "array_va": hex(f["array_va"]), "bias": f["bias"]} for f in found])
-
-    def _rom_profile_order(self, array_vas):
-        """Corroborate the recovered arrays against md1rom's profile table.
-
-        md1rom carries, per profile, the runtime address of that profile's node
-        pointer array.  Nothing in the discovery above used it, so agreement is
-        a genuine second witness -- and it also supplies the vendor's own
-        profile numbering, which is what earlier device-specific work reported.
-        """
-        want = set(array_vas)
-        if np is None or not want:
-            return {}, None
-        rw = np.frombuffer(self.rom[:len(self.rom) // 4 * 4], dtype="<u4")
-        hit = np.isin(rw, np.fromiter(sorted(want), dtype="<u8").astype("<u4"))
-        idx = np.flatnonzero(hit)
-        if not len(idx):
-            return {}, None
-        # Longest run of consecutive words that are all recovered array addresses.
-        best = (0, 0, 0)
-        start = prev = int(idx[0])
-        for z in list(idx[1:]) + [None]:
-            z = None if z is None else int(z)
-            if z != (prev + 1 if prev is not None else None):
-                ln = prev - start + 1
-                if ln > best[0]:
-                    best = (ln, start, prev)
-                if z is None:
-                    break
-                start = z
-            prev = z
-        ln, w0, w1 = best
-        if ln < 2:
-            return {}, None
-        order = {}
-        for i in range(ln):
-            va = int(rw[w0 + i])
-            order.setdefault(va, i)
-        return order, w0 * 4
-
-    def capability_bank(self) -> Bank:
-        b = self.banks[0]
-        self.rep.info("capability_bank", "flat container exposes one synthetic capability bank",
-                      bank_va=hex(b.bank_va), live_profiles=len(b.images))
-        return b
-
-    def lte_tables(self, cap: Bank, rep: Reporter):
-        """LTE CA rows in this family are a pointer array of row objects."""
-        parser_tables = self.tables
-        results = {}
-        chosen = []
-        for off, n in self.runs:
-            for reloc, _bias in self._hypotheses(off, n):
-                im = self._probe_image(reloc)
-                for row_bias in (4, 0):
-                    combos = []
-                    okall = True
-                    probe = min(n, 32)
-                    for i in range(probe):
-                        va = int(self._words[off // 4 + i])
-                        base = im.resolve(va, 4)
-                        if base is None:
-                            okall = False
-                            break
-                        cb = parse_lte_fields(im, base + row_bias, parser_tables)
-                        if cb is None:
-                            okall = False
-                            break
-                    if not okall:
-                        continue
-                    for i in range(n):
-                        va = int(self._words[off // 4 + i])
-                        base = im.resolve(va, 4)
-                        cb = None if base is None else parse_lte_fields(im, base + row_bias, parser_tables)
-                        if cb is None:
-                            combos = []
-                            break
-                        combos.append(cb)
-                    if combos:
-                        chosen.append({"array_off": off, "count": n, "relocation": reloc,
-                                       "row_bias": row_bias, "rows": combos})
-                        break
-                if chosen and chosen[-1]["array_off"] == off:
-                    break
-        if not chosen:
-            rep.warn("lte_table_missing", "flat loader found no fully valid LTE CA pointer array")
-            return None, {}
-        chosen.sort(key=lambda c: -len(c["rows"]))
-        for i, c in enumerate(chosen):
-            results[i] = c["rows"]
-        rep.info("lte_table", "flat LTE CA row arrays recovered by relocation proof",
-                 arrays=[{"index": i, "array_off": hex(c["array_off"]), "rows": len(c["rows"]),
-                          "relocation": hex(c["relocation"]), "row_bias": c["row_bias"]}
-                         for i, c in enumerate(chosen)])
-        return self.banks[0], results
-
-    @staticmethod
-    def probe(rom: bytes, drdi: bytes) -> int:
-        if np is None:
-            return 0
-        w = np.frombuffer(drdi[:len(drdi) // 4 * 4], dtype="<u4")
-        return len(FlatLoader._runs_from_words(w, FlatLoader.MIN_ARRAY))
 
 
 @dataclass
@@ -1238,118 +909,13 @@ class GrammarParser:
         if o is None:
             return None
         meta0, meta1, lp, nptr = D16.unpack_from(im.drdi, o)
+        # A null pointer means "no such part". Any other value must resolve and
+        # decode; a node with a pointer we cannot follow is not understood.
         lte = self._parse_desc(im, lp, False) if lp else None
         nr = self._parse_desc(im, nptr, True) if nptr else None
-        if lte is None and nr is None:
-            return None
-        # A nonzero *in-image* descriptor pointer that failed is evidence this is not a candidate.
-        if lp and im.contains_va(lp, 16) and lte is None:
-            return None
-        if nptr and im.contains_va(nptr, 16) and nr is None:
+        if (lp and lte is None) or (nptr and nr is None) or (lte is None and nr is None):
             return None
         return RawCandidate(va, meta0, meta1, lte, nr)
-
-    def _pointer_runs(self, im: Image, minrun=4):
-        """Aligned runs of u32 values pointing into this same image."""
-        data = im.drdi[im.source_offset:im.end_source]
-        if np is not None:
-            arr = np.frombuffer(data[:len(data)//4*4], dtype="<u4")
-            lo = im.bank_va + im.alias
-            hi = im.bank_va + im.length + im.alias
-            mask = (arr >= lo) & (arr < hi)
-            idx = np.flatnonzero(mask)
-            if not len(idx):
-                return []
-            runs=[]; s=prev=int(idx[0])
-            for z in idx[1:]:
-                z=int(z)
-                if z != prev+1:
-                    if prev-s+1 >= minrun: runs.append((im.source_offset+s*4, prev-s+1))
-                    s=z
-                prev=z
-            if prev-s+1 >= minrun: runs.append((im.source_offset+s*4, prev-s+1))
-            return runs
-        out=[]; o=im.source_offset
-        while o+4<=im.end_source:
-            v=u32(im.drdi,o)
-            if im.contains_va(v,1):
-                st=o; n=0
-                while o+4<=im.end_source and im.contains_va(u32(im.drdi,o),1):
-                    n+=1; o+=4
-                if n>=minrun: out.append((st,n))
-            else: o+=4
-        return out
-
-    def _validate_run(self, im: Image, off: int, n: int):
-        """Parse a pointer run and return its maximal fully-valid subrun."""
-        validity=[]; parsed=[]
-        for k in range(n):
-            va=u32(im.drdi, off+4*k)
-            c=self.parse_candidate_va(im,va)
-            validity.append(c is not None); parsed.append(c)
-        best=None; st=None
-        for i, ok in enumerate(validity+[False]):
-            if ok and st is None: st=i
-            elif not ok and st is not None:
-                ln=i-st
-                if ln>=4:
-                    cand=(ln,off+4*st,parsed[st:i],n)
-                    if best is None or (cand[0],-cand[1])>(best[0],-best[1]): best=cand
-                st=None
-        return best
-
-    def find_candidate_array(self, im: Image) -> tuple[int, list[RawCandidate], dict]:
-        # Bank selection and extraction use the same immutable image and ROM
-        # dictionaries. Reuse the full validation result, not just a sampled
-        # hint; this also preserves discovery warnings from the first scan.
-        cache = self.loader._candidate_arrays
-        key = id(im)
-        if key not in cache:
-            cache[key] = (im, self._find_candidate_array(im))
-        return cache[key][1]
-
-    def _find_candidate_array(self, im: Image) -> tuple[int, list[RawCandidate], dict]:
-        if im.candidate_hint:
-            hoff, hn = im.candidate_hint
-            best = self._validate_run(im, hoff, hn)
-            if best is None:
-                raise UniversalError(
-                    "%s: loader-supplied candidate array at %#x (%d entries) contains no "
-                    "structurally valid CandidateNode subrun" % (im.label, hoff, hn))
-            ln, off, rows, rawrun = best
-            nr_desc=sum(c.nr is not None for c in rows); lte_desc=sum(c.lte is not None for c in rows)
-            return off, rows, {"file_offset":off,"relative_offset":off-im.source_offset,"count":ln,
-                               "raw_pointer_run_count":rawrun,"nr_descriptors":nr_desc,
-                               "lte_descriptors":lte_desc,"invariant_pass":ln,"invariant_total":ln,
-                               "invariant_rate":1.0,"source":"loader_hint"}
-        best = None
-        all_valid = []
-        for off, n in self._pointer_runs(im, minrun=4):
-            # Maximal valid subruns trim unrelated neighbours at either end.
-            cand = self._validate_run(im, off, n)
-            if cand is None:
-                continue
-            all_valid.append(cand)
-            if best is None or (cand[0],-cand[1])>(best[0],-best[1]):
-                best = cand
-        if best is None:
-            raise UniversalError(f"no structurally valid CandidateNode pointer array found in {im.label}")
-        # The longest valid subrun wins, but say so when there was competition:
-        # on the current corpus there never is, and if that changes the union
-        # is probably incomplete rather than the runner-up being noise.
-        if len(all_valid) > 1:
-            self.rep.warn("candidate_subrun_discarded",
-                          "more than one structurally valid CandidateNode subrun in this image; "
-                          "only the longest is decoded, so the result may be incomplete",
-                          image=im.label,
-                          subrun_lengths=sorted((c[0] for c in all_valid), reverse=True)[:8])
-        ln, off, rows, rawrun = best
-        # Exact invariant is already enforced per descriptor; summarize it explicitly.
-        nr_desc=sum(c.nr is not None for c in rows); lte_desc=sum(c.lte is not None for c in rows)
-        info={"file_offset":off,"relative_offset":off-im.source_offset,"count":ln,
-              "raw_pointer_run_count":rawrun,"nr_descriptors":nr_desc,"lte_descriptors":lte_desc,
-              "invariant_pass":ln,"invariant_total":ln,"invariant_rate":1.0,"source":"scan"}
-        return off, rows, info
 
 
 @dataclass(frozen=True)
@@ -1368,283 +934,100 @@ class FeatureTable:
     def __len__(self): return len(self.objects)
 
 
-class FeatureResolver:
-    def __init__(self, parser: GrammarParser):
-        self.p = parser
+@dataclass
+class CapabilityRoots:
+    bank: Bank
+    vector: "mtk_roots.RootVector"
+    rows: dict               # profile -> [RawCandidate], in firmware order
+    parser: GrammarParser
 
-    def _valid_obj(self, b: bytes) -> bool:
-        if len(b)!=3: return False
-        st,bw,b90=b
-        if st not in (0,1,2,3) or b90 not in (0,1): return False
-        if st==3:
-            return True  # sentinel 03 14 01 deliberately has BW code outside 20-entry enum
-        return 0 <= bw < len(self.p.tables.bw)
 
-    def _absent_objects(self, im: Image) -> list:
-        """File offsets of FeatureObj values that mean "not supported".
+def _decode_vectors(loader: BaseLoader, decode):
+    """Decode every root vector of every bank; keep the ones that close entirely.
 
-        Entry 0 of every feature table is such an object, so these offsets are
-        the only possible table anchors.  What identifies one is its *meaning*
-        -- mimo_status == 3 -- not a byte pattern: modern firmware writes
-        03 14 01 (bandwidth code one past a 20-entry enum) while the MD800
-        legacy family writes 03 0d 01 (the last code of a 14-entry enum).
-        Matching the literal modern triple finds nothing on MD800, and the two
-        stray 03 14 01 byte sequences that do occur there are unrelated data.
-        """
-        lo, hi = im.source_offset, im.end_source
-        max_bw = len(self.p.tables.bw) + 8
-        if np is not None:
-            a = np.frombuffer(im.drdi[lo:hi], dtype=np.uint8)
-            if len(a) < 3:
-                return []
-            m = (a[:-2] == 3) & (a[1:-1] <= max_bw) & (a[2:] <= 1)
-            return [lo + int(i) for i in np.flatnonzero(m)]
-        out = []
-        for o in range(lo, hi - 2):
-            if im.drdi[o] == 3 and im.drdi[o + 1] <= max_bw and im.drdi[o + 2] <= 1:
-                out.append(o)
-        return out
-
-    def find_tables(self, im: Image, min_len=4) -> list:
-        """Locate FeatureObj pointer tables.
-
-        Anchored on the table's entry-0 object rather than swept word by word:
-        the only words that can root a table are those holding the runtime
-        address of an "unsupported" object.  On a 26 MB flat image that is the
-        difference between millions of resolve() calls and a few dozen.
-        """
-        data = im.drdi
-        anchors = self._absent_objects(im)
-        if not anchors:
-            return []
-        # file offset -> runtime address is exactly the inverse of Image.resolve
-        want = sorted(set(o + im.relocation + im.alias for o in anchors))
-
-        roots = []
-        if np is not None:
-            n_words = (im.end_source - im.source_offset) // 4
-            words = np.frombuffer(data, dtype="<u4", count=n_words,
-                                  offset=im.source_offset)
-            hits = np.flatnonzero(np.isin(words, np.array(want, dtype="<u8").astype("<u4")))
-            roots = [im.source_offset + int(h) * 4 for h in hits]
-        else:
-            wantset = set(want)
-            for off in range(im.source_offset, im.end_source - 4, 4):
-                if u32(data, off) in wantset:
-                    roots.append(off)
-
-        out = []
-        covered = 0
-        for off in sorted(roots):
-            # A long array in which every entry happens to address an absent
-            # object makes every one of its positions look like a table root,
-            # and each suffix then looks like a shorter table.  Only the
-            # longest one can be real, so skip roots already inside an
-            # accepted table.  Genuine tables do not nest: entries 1..n-1 of a
-            # real table address supported objects, not absent ones.
-            if off < covered:
-                continue
-            objs = []
-            k = 0
-            while off + 4 * k + 4 <= im.end_source:
-                q = u32(data, off + 4 * k)
-                qo = im.resolve(q, 3)
-                if qo is None:
+    ``decode(image, va)`` returns None for an entry it does not understand.
+    Returns (complete, broken); broken entries say where a list that began well
+    stopped making sense, which is what a new row format looks like.
+    """
+    complete, broken = [], []
+    for bank in loader.banks:
+        for vector in mtk_roots.find_root_vectors(loader.index, bank.images):
+            rows, fault = {}, None
+            for im, pointers in zip(bank.images, vector.lists):
+                out = rows[im.profile] = []
+                for k, va in enumerate(pointers):
+                    row = decode(im, va)
+                    if row is None:
+                        raw = im.read(va, 16) or b""
+                        fault = {"bank": bank.table_index, "rom_offset": hex(vector.offset),
+                                 "profile": im.profile, "entry": k, "of": len(pointers),
+                                 "va": hex(va), "bytes": raw.hex(" ", 4)}
+                        break
+                    out.append(row)
+                if fault:
                     break
-                raw = data[qo:qo + 3]
-                if not self._valid_obj(raw):
-                    break
-                objs.append(FeatureObj(*raw))
-                k += 1
-            if len(objs) < min_len:
-                continue
-            covered = off + 4 * len(objs)
-            # A table of nothing but absent objects carries no capability and
-            # cannot be the DL or UL side of anything.
-            if all(o.mimo_status == 3 for o in objs):
-                continue
-            root_va = off + im.relocation + im.alias
-            out.append(FeatureTable(off, root_va, objs))
-        return out
+            if fault is None:
+                complete.append((bank, vector, rows))
+            elif sum(map(len, rows.values())) >= (4 if vector.code_refs else 32):
+                broken.append(fault)
+    return complete, broken
 
-    def collect_refs(self, rows: list):
-        """Walk the grammar once and record every feature reference.
 
-        Pair selection used to re-walk the whole candidate set for each of the
-        T*(T-1) orderings.  On Pixel that is 46k references per walk.  The walk
-        result does not depend on which tables are assigned, so it is done once
-        and every pair is then scored with array arithmetic.
-        """
-        dl_ids = []
-        ul_ids = []
-        comp_start = []
-        comp_expect = []
-        for c in rows:
-            if not c.nr:
-                continue
-            d = c.nr
-            for var in range(d.variants):
-                cur = var * d.units
-                for band, ulcls, dlcls in d.records:
-                    n = self.p.tables.nr_weights[dlcls]
-                    sl = d.fsc[cur:cur + n]
-                    cur += n
-                    if len(sl) != n:
-                        return None
-                    comp_start.append(len(ul_ids))
-                    comp_expect.append(0 if ulcls in self.p.tables.nr_ul_absent
-                                       else self.p.tables.nr_weights[ulcls])
-                    for scs, ui, di in sl:
-                        dl_ids.append(di)
-                        ul_ids.append(ui)
-                if cur != (var + 1) * d.units:
-                    return None
-        if not dl_ids:
-            return None
-        if np is not None:
-            dl_a = np.array(dl_ids, dtype=np.int64)
-            ul_a = np.array(ul_ids, dtype=np.int64)
-            return {"dl": dl_a, "ul": ul_a,
-                    "start": np.array(comp_start, dtype=np.int64),
-                    "expect": np.array(comp_expect, dtype=np.int64),
-                    "uniq_dl": np.unique(dl_a), "uniq_ul": np.unique(ul_a),
-                    "cache": {}, "np": True}
-        return {"dl": dl_ids, "ul": ul_ids, "start": comp_start, "expect": comp_expect,
-                "uniq_dl": sorted(set(dl_ids)), "uniq_ul": sorted(set(ul_ids)),
-                "cache": {}, "np": False}
+def _one_vector(found, broken, what: str):
+    """Exactly one table may answer to ``what``; anything else is a refusal."""
+    keep = mtk_roots.single_out([v for _, v, _ in found])
+    found = [f for f in found if f[1] in keep]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise UniversalError("md1rom roots %d different complete %s tables (%s); refusing to pick one"
+                             % (len(found), what, ", ".join("bank %d @ %#x" % (b.table_index, v.offset)
+                                                            for b, v, _ in found)))
+    detail = ""
+    if broken:
+        worst = max(broken, key=lambda f: f["of"])
+        detail = ("; the closest list stops at entry {entry} of {of} (bank {bank}, profile {profile}, "
+                  "root {rom_offset}, node {va}: {bytes}), so this image may use a row format "
+                  "that is not known yet".format(**worst))
+    raise UniversalError("no md1rom root leads to a complete %s table%s" % (what, detail))
 
-    def _evaluate_pair(self, refs, dl: FeatureTable, ul: FeatureTable):
-        if refs is None:
-            return False, {"reason": "grammar_walk_failed"}
-        dl_ids, ul_ids = refs["dl"], refs["ul"]
-        dl_status = [o.mimo_status for o in dl.objects]
-        ul_status = [o.mimo_status for o in ul.objects]
-        if refs["np"]:
-            maxdi = int(refs["uniq_dl"][-1]); maxui = int(refs["uniq_ul"][-1])
-            if maxdi >= len(dl) or maxui >= len(ul):
-                return False, {"reason": "feature_id_oob", "max_dl": maxdi, "max_ul": maxui}
-            dls = np.array(dl_status, dtype=np.int64)
-            uls = np.array(ul_status, dtype=np.int64)
-            # Cheap first: only the *distinct* referenced ids matter for the DL
-            # sanity test, and there are at most a few dozen of them.
-            if bool((dls[refs["uniq_dl"]] == 3).any()):
-                return False, {"reason": "dl_references_unsupported"}
-            # Two UL tables that classify every referenced id the same way give
-            # identical closure results, so memoise on that signature.  Flat
-            # images offer many near-duplicate tables and this collapses them.
-            sig = ("detail",) + tuple(bool(x) for x in (uls[refs["uniq_ul"]] != 3))
-            cached = refs["cache"].get(sig)
-            if cached is None:
-                active = (uls[ul_ids] != 3).astype(np.int64)
-                sums = (np.add.reduceat(active, refs["start"]) if len(refs["start"])
-                        else np.zeros(0, dtype=np.int64))
-                bad = np.flatnonzero(sums != refs["expect"])
-                cached = (int(len(sums)), int(len(sums)) - int(len(bad)),
-                          None if not len(bad) else (int(refs["expect"][int(bad[0])]),
-                                                     int(sums[int(bad[0])])))
-                refs["cache"][sig] = cached
-            checks, ok, firstbad = cached
-            if firstbad is not None:
-                return False, {"reason": "ul_class_feature_mismatch",
-                               "expected": firstbad[0], "active": firstbad[1]}
-            refs_n = int(len(dl_ids))
-        else:
-            maxdi = max(dl_ids); maxui = max(ul_ids)
-            if maxdi >= len(dl) or maxui >= len(ul):
-                return False, {"reason": "feature_id_oob", "max_dl": maxdi, "max_ul": maxui}
-            if any(dl_status[i] == 3 for i in dl_ids):
-                return False, {"reason": "dl_references_unsupported"}
-            starts = refs["start"] + [len(ul_ids)]
-            checks = ok = 0
-            for i, e in enumerate(refs["expect"]):
-                act = sum(1 for j in range(starts[i], starts[i + 1]) if ul_status[ul_ids[j]] != 3)
-                checks += 1
-                if act != e:
-                    return False, {"reason": "ul_class_feature_mismatch", "expected": e, "active": act}
-                ok += 1
-            refs_n = len(dl_ids)
-        slack = (len(dl) - (maxdi + 1)) + (len(ul) - (maxui + 1))
-        exact = int(len(dl) == maxdi + 1) + int(len(ul) == maxui + 1)
-        return True, {"refs": refs_n, "max_dl_id": maxdi, "max_ul_id": maxui,
-                      "ul_checks": checks, "ul_checks_ok": ok, "slack": slack,
-                      "exact_lengths": exact}
 
-    def _ul_closure(self, refs, ul: FeatureTable):
-        """Does this table satisfy the UL class check for every component?
+def _root_evidence(loader: BaseLoader, bank: Bank, vector) -> dict:
+    witness = mtk_roots.count_witness(loader.rom, vector)
+    return {
+        "status": "proven" if vector.code_refs else "structural",
+        "basis": ("modem code loads this root vector; every list is decoded from its root to its "
+                  "terminating zero" if vector.code_refs else
+                  "the only root vector whose lists all decode from root to terminating zero; "
+                  "no instruction loading it was identified"),
+        "bank": bank.table_index, "rom_offset": hex(vector.offset),
+        "loaded_by": [hex(x) for x in vector.code_refs], "counts": vector.counts,
+        "count_words": {k: hex(v) for k, v in witness.items()},
+        "stray_words_ignored": [hex(x) for x in vector.aliases]}
 
-        Depends only on the UL table, which is the whole point: the check can
-        be answered per table instead of per (DL, UL) ordering.
-        """
-        maxui = int(refs["uniq_ul"][-1]) if refs["np"] else max(refs["uniq_ul"])
-        if len(ul) <= maxui:
-            return False
-        status = [o.mimo_status for o in ul.objects]
-        if refs["np"]:
-            uls = np.array(status, dtype=np.int64)
-            # Keyed separately from _evaluate_pair's cache: same signature,
-            # different payload.
-            sig = ("closure",) + tuple(bool(x) for x in (uls[refs["uniq_ul"]] != 3))
-            cached = refs["cache"].get(sig)
-            if cached is None:
-                active = (uls[refs["ul"]] != 3).astype(np.int64)
-                sums = (np.add.reduceat(active, refs["start"]) if len(refs["start"])
-                        else np.zeros(0, dtype=np.int64))
-                cached = bool((sums == refs["expect"]).all())
-                refs["cache"][sig] = cached
-            return cached
-        starts = list(refs["start"]) + [len(refs["ul"])]
-        for i, e in enumerate(refs["expect"]):
-            act = sum(1 for j in range(starts[i], starts[i + 1])
-                      if status[refs["ul"][j]] != 3)
-            if act != e:
-                return False
-        return True
 
-    def _dl_admissible(self, refs, dl: FeatureTable):
-        maxdi = int(refs["uniq_dl"][-1]) if refs["np"] else max(refs["uniq_dl"])
-        if len(dl) <= maxdi:
-            return False
-        return not any(dl.objects[int(i)].mimo_status == 3 for i in refs["uniq_dl"])
-
-    def pair_candidates(self, rows: list, tables: list, cap: int = 16):
-        """Rank DL/UL feature-table assignments that survive every check.
-
-        Every condition in _evaluate_pair reads either the DL table or the UL
-        table, never both, so the admissible tables can be found in O(T) per
-        side rather than O(T^2) over orderings.  That matters: one MD800
-        profile offers 7489 candidate tables, where the product form spends
-        over a minute to reach the same answer.
-
-        Only the best `cap` tables per side (fewest unused entries first) are
-        combined and scored in full, which bounds the work while keeping the
-        ranking of the winner unchanged -- the tiebreak beyond slack is root
-        proximity, and a table with more slack can never outrank one with less.
-        """
-        refs = self.collect_refs(rows)
-        if refs is None:
-            self.last_pair_stats = {"reason": "grammar_walk_failed"}
-            return []
-        maxdi = int(refs["uniq_dl"][-1]) if refs["np"] else max(refs["uniq_dl"])
-        maxui = int(refs["uniq_ul"][-1]) if refs["np"] else max(refs["uniq_ul"])
-        dls = sorted(((len(t) - (maxdi + 1), t) for t in tables if self._dl_admissible(refs, t)),
-                     key=lambda x: (x[0], x[1].root_off))
-        uls = sorted(((len(t) - (maxui + 1), t) for t in tables if self._ul_closure(refs, t)),
-                     key=lambda x: (x[0], x[1].root_off))
-        self.last_pair_stats = {"tables": len(tables), "dl_admissible": len(dls),
-                                "ul_admissible": len(uls), "max_dl_id": maxdi,
-                                "max_ul_id": maxui, "capped": len(dls) > cap or len(uls) > cap}
-        good = []
-        for _sd, dl in dls[:cap]:
-            for _su, ul in uls[:cap]:
-                if dl is ul:
-                    continue
-                ok, detail = self._evaluate_pair(refs, dl, ul)
-                if ok:
-                    # Lower slack, more exact boundaries, closer roots preferred.
-                    score = (detail["slack"], -detail["exact_lengths"],
-                             abs(dl.root_off - ul.root_off))
-                    good.append((score, dl, ul, detail))
-        return sorted(good, key=lambda x: x[0])
+def locate_candidates(loader: BaseLoader, rep: Reporter) -> CapabilityRoots:
+    parser = GrammarParser(loader, rep)
+    found, broken = _decode_vectors(loader, parser.parse_candidate_va)
+    found = [f for f in found if any(c.nr for rows in f[2].values() for c in rows)]
+    bank, vector, rows = _one_vector(found, broken, "NR/EN-DC candidate")
+    evidence = loader.evidence["candidates"] = _root_evidence(loader, bank, vector)
+    # The root block repeats the list lengths. Newer builds store one per
+    # profile, the MD800 builds only the largest. A list cut short, or a root
+    # that lands inside a list, still decodes; these words are what notices.
+    counted = evidence["count_words"]
+    evidence["length_check"] = ("every profile" if "per_profile_counts" in counted else
+                                "largest profile only" if counted else "none")
+    per_profile_expected = loader.tables.bw_family == "modern20"
+    if "per_profile_counts" not in counted and (per_profile_expected or not counted):
+        evidence["status"] = "structural"
+        rep.warn("candidate_length_unconfirmed",
+                 "the firmware's own count words do not match the candidate list lengths, so a list may "
+                 "be cut short", rom_offset=hex(vector.offset), counts=vector.counts)
+    rep.info("capability_bank", "followed the candidate root vector", bank_va=hex(bank.bank_va),
+             bank_index=bank.table_index, live_profiles=len(bank.images),
+             rom_offset=hex(vector.offset), counts=vector.counts)
+    return CapabilityRoots(bank, vector, rows, parser)
 
 
 @dataclass
@@ -1652,63 +1035,114 @@ class ProfileState:
     image: Image
     candidates: list[RawCandidate]
     candidate_info: dict
-    feature_tables: list[FeatureTable]
-    feature_pairs: list
     dl_table: Optional[FeatureTable]=None
     ul_table: Optional[FeatureTable]=None
     feature_detail: dict=field(default_factory=dict)
-    pair_stats: dict=field(default_factory=dict)
 
 
-def establish_feature_pairs(states: list[ProfileState], rep: Reporter):
-    """Resolve DL/UL feature-table direction across all live profiles.
+def feature_references(tables: RomTables, rows: list) -> dict:
+    """Feature ids used by one profile, plus the uplink carriers each band owes.
 
-    Usually one assignment passes.  If a profile has a symmetric tie (same table
-    lengths/reference domains), use the unanimous root-order direction proved by
-    the unambiguous sibling profiles in the same bank.
+    Uplink carriers are balanced per band inside a variant, not per record: the
+    MD800 images store n48 as {UL class B, one carrier} + {no UL class, two
+    carriers} with one active uplink carrier in each record.
     """
-    orientations=[]
-    for s in states:
-        if len(s.feature_pairs)==1:
-            _,dl,ul,_=s.feature_pairs[0]
-            orientations.append("DL_FIRST" if dl.root_off<ul.root_off else "UL_FIRST")
-        elif s.feature_pairs:
-            bestscore=s.feature_pairs[0][0]
-            tied=[x for x in s.feature_pairs if x[0][:2]==bestscore[:2]]
-            if len(tied)==1:
-                _,dl,ul,_=tied[0]; orientations.append("DL_FIRST" if dl.root_off<ul.root_off else "UL_FIRST")
-    hint=Counter(orientations).most_common(1)[0][0] if orientations else None
-    unresolved=[]
-    for s in states:
-        if not s.feature_pairs:
-            # No table pair satisfies domain closure and the UL class check for
-            # this profile, so its candidate array is not proved and it must
-            # not contribute rows.  Dropping it quietly would under-report and
-            # aborting would discard the profiles that *are* proved, so it is
-            # recorded as an error and the union is marked incomplete.
-            unresolved.append(s)
-            rep.fail("feature_pair_unresolved",
-                     "no DL/UL feature-table assignment passes domain and UL-class closure; "
-                     "this profile is excluded from the union",
-                     profile=s.image.profile, image=s.image.label,
-                     candidates=s.candidate_info.get("count"),
-                     feature_tables=len(s.feature_tables))
+    dl, ul, group, owed = [], [], [], []
+    for c in rows:
+        d = c.nr
+        if not d:
             continue
-        candidates=s.feature_pairs
-        if hint:
-            matching=[x for x in candidates if ("DL_FIRST" if x[1].root_off<x[2].root_off else "UL_FIRST")==hint]
-            if matching: candidates=matching
-        score,dl,ul,detail=candidates[0]
-        s.dl_table,s.ul_table,s.feature_detail=dl,ul,{**detail,"score":list(score),"order_hint":hint,
-            "dl_root_relative":dl.root_off-s.image.source_offset,"ul_root_relative":ul.root_off-s.image.source_offset,
-            "dl_len":len(dl),"ul_len":len(ul)}
-    resolved=[x for x in states if x not in unresolved]
-    if not resolved:
-        raise UniversalError("no capability profile could be resolved: no DL/UL feature-table "
-                             "assignment passes domain and UL-class closure on any profile")
-    rep.info("feature_orientation","resolved DL/UL feature-table orientation across capability profiles",
-             hint=hint, profiles=len(resolved), unresolved=[x.image.profile for x in unresolved])
-    return resolved, [x.image.profile for x in unresolved]
+        for variant in range(d.variants):
+            cur, bands = variant * d.units, {}
+            for band, ulc, dlc in d.records:
+                if band not in bands:
+                    bands[band] = len(owed)
+                    owed.append(0)
+                g = bands[band]
+                owed[g] += 0 if ulc in tables.nr_ul_absent else tables.nr_weights[ulc]
+                for _scs, ui, di in d.fsc[cur:cur + tables.nr_weights[dlc]]:
+                    dl.append(di); ul.append(ui); group.append(g)
+                cur += tables.nr_weights[dlc]
+    return {"dl": np.unique(np.array(dl, dtype=np.int64)), "ul": np.array(ul, dtype=np.int64),
+            "group": np.array(group, dtype=np.int64), "owed": np.array(owed, dtype=np.int64)}
+
+
+def feature_fault(refs: dict, dl: FeatureTable, ul: FeatureTable) -> Optional[str]:
+    """Why (dl, ul) cannot be this profile's tables, or None if everything closes."""
+    if not len(refs["dl"]):
+        return None
+    if refs["dl"][-1] >= len(dl) or refs["ul"].max() >= len(ul):
+        return "a feature id lies outside the table"
+    if any(dl.objects[i].mimo_status == 3 for i in refs["dl"].tolist()):
+        return "a downlink carrier refers to an unsupported object"
+    active = np.array([o.mimo_status != 3 for o in ul.objects])[refs["ul"]]
+    have = np.bincount(refs["group"], weights=active, minlength=len(refs["owed"]))
+    bad = int((have != refs["owed"]).sum())
+    return f"{bad} of {len(have)} uplink classes disagree with their active carriers" if bad else None
+
+
+def locate_features(loader: BaseLoader, cap: CapabilityRoots, rep: Reporter):
+    """The two feature root vectors of the capability bank, and which is which.
+
+    Entry 0 of either table is the "unsupported" object {3, N, x}, where N is one
+    past the firmware's bandwidth enum. That both identifies the vectors and
+    checks the enum that was read from md1rom. Which one is downlink is fixed
+    per build, so a direction has to hold for every profile, not for a majority.
+    """
+    size, found, foreign = len(loader.tables.bw), [], set()
+    for vector in mtk_roots.find_root_vectors(loader.index, cap.bank.images):
+        tables = []
+        for im, pointers, start in zip(cap.bank.images, vector.lists, vector.starts):
+            raw = [im.read(p, 3) for p in pointers]
+            if any(r is None or r[0] > 3 or r[2] > 1 for r in raw) or raw[0][0] != 3:
+                break
+            tables.append(FeatureTable(start, start + im.relocation + im.alias,
+                                       [FeatureObj(*r) for r in raw]))
+        if len(tables) != len(cap.bank.images):
+            continue
+        sizes = {t.objects[0].bw_code for t in tables}
+        if sizes != {size}:
+            foreign |= sizes
+        elif all(o.mimo_status == 3 or o.bw_code < size for t in tables for o in t.objects):
+            found.append((vector, tables))
+    keep = mtk_roots.single_out([v for v, _ in found])
+    found = [f for f in found if f[0] in keep]
+    if len(found) != 2:
+        hint = (" (feature objects there declare a %s-entry bandwidth enum, the dictionary has %d)"
+                % ("/".join(map(str, sorted(foreign))), size) if foreign else "")
+        raise UniversalError("expected one downlink and one uplink feature root vector in bank %d, found %d%s"
+                             % (cap.bank.table_index, len(found), hint))
+    refs = {p: feature_references(loader.tables, rows) for p, rows in cap.rows.items()}
+    trial = []
+    for (dv, dt), (uv, ut) in (found, found[::-1]):
+        faults = {im.profile: feature_fault(refs[im.profile], d, u)
+                  for im, d, u in zip(cap.bank.images, dt, ut)}
+        trial.append((sum(f is None for f in faults.values()), dv, dt, uv, ut,
+                      {p: f for p, f in faults.items() if f}))
+    trial.sort(key=lambda t: -t[0])
+    good, dv, dt, uv, ut, faults = trial[0]
+    if not good or (trial[1][0] and faults) or trial[1][0] == good:
+        raise UniversalError("the downlink/uplink direction of the feature tables is not decided by the data: "
+                             + "; ".join("%#x as downlink closes %d of %d profiles"
+                                         % (t[1].offset, t[0], len(refs)) for t in trial))
+    loaded = bool(dv.code_refs and uv.code_refs)
+    loader.evidence["features"] = {
+        "status": "proven" if loaded and not faults else "structural",
+        "basis": "two root vectors carry feature objects; only this direction closes every reference",
+        "dl_rom_offset": hex(dv.offset), "ul_rom_offset": hex(uv.offset),
+        "loaded_by": [hex(x) for x in dv.code_refs + uv.code_refs],
+        "bandwidth_enum_size": size, "dl_counts": dv.counts, "ul_counts": uv.counts,
+        "unresolved_profiles": sorted(faults)}
+    t = loader.tables
+    if t.ul_caps:
+        loader.evidence["uplink_cap"] = {
+            "status": "proven",
+            "basis": "the row decoder loads this table next to the bandwidth enum and the class weights",
+            "rom_offset": hex(t.ul_caps_off), "loaded_by": [hex(x) for x in t.ul_caps_loaded_by],
+            "max_uplink_mhz": {"n%d" % b: m for b, m in t.ul_caps}}
+    rep.info("feature_orientation", "resolved the DL/UL feature root vectors",
+             dl_rom_offset=hex(dv.offset), ul_rom_offset=hex(uv.offset), profiles=good)
+    return {im.profile: (d, u) for im, d, u in zip(cap.bank.images, dt, ut)}, faults, (dv, uv)
 
 
 def combo_key(cb: export.Combo):
@@ -1743,7 +1177,7 @@ def decode_profile_combos(p: GrammarParser, s: ProfileState) -> list[export.Comb
                     lte_comps.append(export.LteComponent(band,dl,ul,mm))
                 if cur != (var+1)*d.units: raise UniversalError("LTE cursor exhaustion failed")
             if cand.nr:
-                d=cand.nr; var=0 if nvar==1 else v; cur=var*d.units
+                d=cand.nr; var=0 if nvar==1 else v; cur=var*d.units; balance=Counter()
                 for band,ul,dl in d.records:
                     n=p.tables.nr_weights[dl]; sl=d.fsc[cur:cur+n]; cur+=n
                     ccs=[]; active_ul=0
@@ -1754,17 +1188,17 @@ def decode_profile_combos(p: GrammarParser, s: ProfileState) -> list[export.Comb
                         if dob.mimo_status not in DL_MIMO: raise UniversalError("DL feature references unsupported object")
                         dl_bw=p.tables.bw[dob.bw_code]
                         if uob.mimo_status in UL_MIMO:
-                            active_ul+=1; um=UL_MIMO[uob.mimo_status]; ub=p.tables.bw[uob.bw_code]
+                            active_ul+=1; um=UL_MIMO[uob.mimo_status]; ub=p.tables.uplink_mhz(band,uob.bw_code)
                         else:
                             um=ub=None
                         ccs.append(export.NrCC(SCS[scs],DL_MIMO[dob.mimo_status],dl_bw,um,ub))
                     exp=0 if ul in p.tables.nr_ul_absent else p.tables.nr_weights[ul]
-                    if active_ul!=exp:
-                        raise UniversalError(f"UL feature/class mismatch after pair resolution: band n{band}, active={active_ul}, expected={exp}")
+                    balance[band]+=active_ul-exp   # owed per band, see feature_references
                     # Normalize all discovered absent sentinels to the shared exporter's canonical 0x1c.
                     ul_norm=NR_UL_ABSENT_CANON if ul in p.tables.nr_ul_absent else ul
                     nr_comps.append(export.NrComponent(band,dl,ul_norm,ccs))
                 if cur != (var+1)*d.units: raise UniversalError("NR cursor exhaustion failed")
+                if any(balance.values()): raise UniversalError(f"UL class/feature mismatch on {dict(balance)}")
             out.append(export.Combo(lte_comps,nr_comps))
     return out
 
@@ -1879,139 +1313,143 @@ def parse_lte_row36(im: Image, off: int, tables: RomTables) -> Optional[LteRow]:
     return LteRow(off, export.Combo(comps,[]), "extended36")
 
 
-def scan_lte_rows_bank(bank:Bank,tables:RomTables,rep:Reporter) -> dict[int,list[export.Combo]]:
-    """Find supported contiguous LTE row tables by 100% invariant runs.
+# Where the component count sits inside an LTE CA row object. The row's address
+# comes from the firmware's pointer list, so this is the only thing left to tell.
+LTE_LAYOUTS = {
+    "count_at_4": lambda im, off, t: parse_lte_fields(im, off + 4, t),
+    "legacy32": lambda im, off, t: (r := parse_lte_row(im, off, t)) and r.combo,
+    "extended36": lambda im, off, t: (r := parse_lte_row36(im, off, t)) and r.combo,
+}
 
-    Older grid/CDF images use 32-byte rows.  Newer grid images use the
-    extended 36-byte layout decoded above.  Layout selection is structural:
-    scan every four-byte phase for each stride and retain the longest fully
-    valid run, rather than keying the choice to a device or chipset name.
+
+SETTER_SPAN = 0x100
+
+
+def split_lte_lists(found: list):
+    """Separate the LTE CA list from the second list kept beside it.
+
+    The LTE setter loads two row lists. The capability builder reads only the
+    first; the second is bounded by EL1D_RF_SAWLESS_BLACKLIST_MAX_Number_Size_Get
+    on MT6993 and is empty on every newer image. A Redmi Note 12 Pro capture
+    reports the first list row for row (807 of 807) and nothing from the second.
+    The order in which the setter loads them is the same in all generations;
+    their order in memory is not.
     """
-    result={}
-    for im in bank.images:
-        best=[]
-        for stride, count_delta, parser in (
-                (32, 8, parse_lte_row), (36, 12, parse_lte_row36)):
-            # Source offsets need not be stride-aligned, so cover every
-            # four-byte phase relative to the complete DRDI image.
-            for residue in range(0,stride,4):
-                rows=[]; cur=[]
-                start=im.source_offset+((residue-im.source_offset)%stride)
-                offsets = range(start, im.end_source - stride + 1, stride)
-                if np is not None and offsets:
-                    # The count is only a prefilter. Full acceptance remains
-                    # the parser's pointer and semantic invariant proof.
-                    counts = np.ndarray((len(offsets),), dtype="<u4", buffer=im.drdi,
-                                        offset=start + count_delta, strides=(stride,))
-                    offsets = (start + int(i) * stride
-                               for i in np.flatnonzero((counts >= 1) & (counts <= 16)))
-                previous = None
-                for off in offsets:
-                    # Skipped impossible rows still terminate invariant runs.
-                    if previous is not None and off != previous + stride:
-                        if len(cur)>=4: rows.append(cur)
-                        cur=[]
-                    previous = off
-                    r=parser(im,off,tables)
-                    if r:
-                        cur.append(r)
-                    else:
-                        if len(cur)>=4: rows.append(cur)
-                        cur=[]
-                if len(cur)>=4: rows.append(cur)
-                if rows:
-                    m=max(rows,key=len)
-                    if len(m)>len(best): best=m
-        if best:
-            result[im.profile]=[r.combo for r in best]
-            rep.info("lte_row_table","found invariant-valid LTE CA row table",
-                     bank_va=hex(bank.bank_va),profile=im.profile,
-                     relative_off=hex(best[0].off-im.source_offset),rows=len(best),
-                     row_layout=best[0].layout,
-                     row_stride=36 if best[0].layout == "extended36" else 32)
-    return result
+    loaded = [f for f in found if f[1].code_refs]
+    if len(loaded) != 2 or loaded[0][0] is not loaded[1][0]:
+        return found, None
+    first, second = sorted(loaded, key=lambda f: f[1].code_refs[0])
+    if any(len(f[1].code_refs) != 1 for f in loaded) or \
+            second[1].code_refs[0] - first[1].code_refs[0] > SETTER_SPAN:
+        return found, None
+    return [first], {"rom_offset": hex(second[1].offset), "counts": second[1].counts,
+                     "exported": False, "reason": "not read by the capability builder"}
 
 
-def choose_lte_bank(loader:BaseLoader, cap:Bank, rep:Reporter):
-    """Collect LTE CA rows from EVERY bank that contains invariant-valid ones.
+def beside_single_band_list(loader: BaseLoader, bank: Bank, vector) -> bool:
+    """The LTE root block keeps the single-band list next to the CA list.
 
-    This used to pick a single bank -- the one with the widest coverage -- and
-    discard the rest.  That lost real data: on every grid device examined the
-    capability bank carries a second, small LTE table of single-band entries
-    (b1A2A, b8A2A, b19A2A, b26A2A ...) that does not appear in the main CA
-    table at all, 9 to 18 rows per device.
-
-    Extraction does not get to choose.  A bank whose rows satisfy the class
-    weight invariant, MIMO encoding and cursor exhaustion has earned its place
-    in the output; deciding that single-carrier entries are uninteresting is a
-    consumer's judgement, not the parser's.  The primary bank is still
-    identified and reported, because knowing which table a row came from is
-    useful, but nothing is dropped.
-
-    Returns (primary_bank, {profile: [Combo]}) where the profile map is the
-    union across banks, plus a per-bank breakdown on the reporter.
+    Its objects start {band index, DL MIMO status}. Which side it is on differs
+    by generation. A stray word that merely lands in the CA list lacks it.
     """
-    pool = [b for b in loader.banks if b.images]
-    found = []
-    for b in pool:
-        rows = scan_lte_rows_bank(b, loader.tables, rep)
-        if rows:
-            score = (max(map(len, rows.values())), sum(map(len, rows.values())), len(rows))
-            found.append((score, b, rows))
-    # Preserve physical provenance for the GUI; the CLI's merged projection
-    # remains available below.
-    loader.lte_rows_by_bank = {b.table_index: rows for _score, b, rows in found}
-    if not found:
-        rep.warn("lte_bank_missing", "no invariant-valid modern 32-byte LTE CA table found")
+    step = 4 * len(bank.images)
+    for side in (-step, step):
+        for k, im in enumerate(bank.images):
+            at = vector.offset + side + 4 * k
+            if not 0 <= at <= len(loader.rom) - 4:
+                break
+            listed = mtk_roots.terminated_list(im, u32(loader.rom, at))
+            objects = [im.read(va, 2) for va in listed[1]] if listed else []
+            bands = [loader.tables.lte_band_map[o[0]] if o and o[0] < BANDMAP_LEN else 0 for o in objects]
+            if not bands or not all(bands) or len(set(bands)) != len(bands) or any(o[1] not in (2, 3) for o in objects):
+                break
+        else:
+            return True
+    return False
+
+
+def locate_lte(loader: BaseLoader, rep: Reporter):
+    """Follow the LTE CA root vector. Returns (bank, {profile: [Combo]}).
+
+    Rows are taken only from that list. Earlier versions also swept each bank
+    for row-shaped data and so picked up LTE descriptors of the NR bank's
+    single-carrier fallback nodes, reading their uplink byte as downlink MIMO.
+    """
+    found, broken = [], []
+    for name, parse in LTE_LAYOUTS.items():
+        def decode(im, va):
+            off = im.resolve(va, 4)
+            return None if off is None else parse(im, off, loader.tables)
+        complete, partial = _decode_vectors(loader, decode)
+        found += [(b, v, (name, rows)) for b, v, rows in complete]
+        broken += partial
+    loader.lte_rows_by_bank = {}
+    found = [f for f in found if f[1].code_refs or beside_single_band_list(loader, f[0], f[1])]
+    found, second = split_lte_lists(found)
+    try:
+        bank, vector, (layout, rows) = _one_vector(found, broken, "LTE CA")
+    except UniversalError as exc:
+        # NR/EN-DC stands on its own roots, so it is still reported, but an
+        # empty LTE list must never read as "this modem has no LTE CA".
+        loader.evidence["lte"] = {"status": "missing", "basis": str(exc)}
+        rep.fail("lte_unresolved", str(exc))
         return None, {}
-    found.sort(key=lambda x: x[0], reverse=True)
-    primary_score, primary, primary_rows = found[0]
-
-    merged: dict[int, list] = defaultdict(list)
-    for _score, b, rows in found:
-        for prof, combos in rows.items():
-            merged[prof].extend(combos)
-    merged = {k: dedup_exact(v) for k, v in sorted(merged.items())}
-
-    rep.info("lte_bank", "collected LTE CA rows from every bank with invariant-valid rows",
-             primary_bank=hex(primary.bank_va), banks=len(found),
-             per_bank=[{"bank_va": hex(b.bank_va),
-                        "primary": b.bank_va == primary.bank_va,
-                        "profiles": {str(k): len(v) for k, v in sorted(rows.items())}}
-                       for _s, b, rows in found],
-             merged_profiles={str(k): len(v) for k, v in merged.items()})
-    return primary, merged
+    rows = {p: dedup_exact(r) for p, r in rows.items()}
+    loader.lte_rows_by_bank = {bank.table_index: rows}
+    loader.evidence["lte"] = {**_root_evidence(loader, bank, vector), "row_layout": layout,
+                              "second_list": second}
+    rep.info("lte_bank", "followed the LTE CA root vector", bank_index=bank.table_index,
+             bank_va=hex(bank.bank_va), rom_offset=hex(vector.offset), row_layout=layout,
+             profiles={str(p): len(r) for p, r in rows.items()})
+    return bank, rows
 
 
 def extract_capability(loader:BaseLoader, profile_arg:str, rep:Reporter):
     if isinstance(loader, Nr15Loader):
         return loader.decoder.extract_capability(profile_arg)
-    cap=loader.capability_bank(); parser=GrammarParser(loader,rep); fr=FeatureResolver(parser)
-    states=[]
-    for im in cap.images:
-        if profile_arg!="all" and im.profile!=int(profile_arg): continue
-        off,rows,info=parser.find_candidate_array(im)
-        fts=fr.find_tables(im)
-        pairs=fr.pair_candidates(rows,fts)
-        st=ProfileState(im,rows,info,fts,pairs)
-        st.pair_stats=dict(getattr(fr,"last_pair_stats",{}) or {})
-        states.append(st)
-        rep.info("candidate_array","candidate array located by structural invariant",
-                 bank_va=hex(cap.bank_va),profile=im.profile,**info,feature_tables=len(fts),passing_feature_pairs=len(pairs))
-    if not states: raise UniversalError(f"requested profile {profile_arg} is not live in capability bank")
-    states, unresolved = establish_feature_pairs(states,rep)
+    cap = loader.capability()
+    tables, faults, (dv, uv) = locate_features(loader, cap, rep)
+    states, unresolved = [], []
+    for im, start, count in zip(cap.bank.images, cap.vector.starts, cap.vector.counts):
+        if profile_arg != "all" and im.profile != int(profile_arg):
+            continue
+        rows = cap.rows[im.profile]
+        info = {"file_offset": start, "relative_offset": start - im.source_offset, "count": count,
+                "rom_root_word": hex(cap.vector.offset + 4 * im.profile),
+                "nr_descriptors": sum(c.nr is not None for c in rows),
+                "lte_descriptors": sum(c.lte is not None for c in rows),
+                "source": "rom_root", "terminated": True}
+        if im.profile in faults:
+            # The candidate list is proved but its carriers are not, so the
+            # profile contributes no rows and the union is marked incomplete.
+            unresolved.append(im.profile)
+            rep.fail("feature_pair_unresolved",
+                     "feature references of this profile do not close; it is excluded from the union",
+                     profile=im.profile, image=im.label, candidates=count, reason=faults[im.profile])
+            continue
+        dl, ul = tables[im.profile]
+        states.append(ProfileState(im, rows, info, dl, ul, {
+            "dl_len": len(dl), "ul_len": len(ul),
+            "dl_root_relative": dl.root_off - im.source_offset,
+            "ul_root_relative": ul.root_off - im.source_offset,
+            "dl_rom_root_word": hex(dv.offset + 4 * im.profile),
+            "ul_rom_root_word": hex(uv.offset + 4 * im.profile)}))
+        rep.info("candidate_array", "candidate list read from its md1rom root",
+                 bank_va=hex(cap.bank.bank_va), profile=im.profile, **info)
+    if not states:
+        raise UniversalError(f"requested profile {profile_arg} is not live in the capability bank"
+                             if not unresolved else "no capability profile could be resolved")
 
     per_profile={}; union=[]
     for s in states:
-        combos=decode_profile_combos(parser,s)
-        exact=dedup_exact(combos); per_profile[s.image.profile]=exact; union.extend(exact)
+        exact=dedup_exact(decode_profile_combos(cap.parser,s)); per_profile[s.image.profile]=exact; union.extend(exact)
     union=dedup_exact(union)
 
-    lte_bank,lte_profiles=loader.lte_tables(cap,rep)
+    lte_bank,lte_profiles=loader.lte_tables(cap.bank,rep)
     if profile_arg!="all" and lte_profiles:
         lte_profiles={k:v for k,v in lte_profiles.items() if k==int(profile_arg)}
     lte_union=dedup_exact(x for rows in lte_profiles.values() for x in rows)
-    return cap,states,per_profile,union,lte_bank,lte_profiles,lte_union,unresolved
+    return cap.bank,states,per_profile,union,lte_bank,lte_profiles,lte_union,unresolved
 
 
 def gui_family_counts(combos):
@@ -2109,11 +1547,7 @@ def serialize_profile_summary(states,per_profile):
     for s in states:
         combos=per_profile[s.image.profile]; en,nr,lt=export.classify(combos,1)
         out.append({"profile":s.image.profile,"image":s.image.to_dict(),"candidate_array":s.candidate_info,
-                    "feature_tables_found":len(s.feature_tables),
-                    "feature_tables":[{"root_relative":hex(t.root_off-s.image.source_offset),"length":len(t)}
-                                      for t in sorted(s.feature_tables, key=lambda t:-len(t))[:12]],
                     "feature_resolution":s.feature_detail,
-                    "feature_pair_search":s.pair_stats,
                     "decoded_rows":len(combos),"kinds":{"endc":len(en),"nrca":len(nr),"lte":len(lt)},
                     "gui_counts": gui_family_counts(combos)})
     return out
@@ -2295,7 +1729,7 @@ def run_secondary_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
                           "kinds": {"endc": counts["endc"], "nrca": counts["nrca"],
                                     "lte": counts["lte"]}, "gui_counts": counts})
     gui_counts = gui_family_counts(combos)
-    return {"loader": loader.name, "rom_tables": loader.tables.as_dict(),
+    return {"loader": loader.name, "evidence": loader.evidence, "rom_tables": loader.tables.as_dict(),
             "banks": [b.to_dict() for b in loader.banks],
             "capability_bank": hex(cap.bank_va), "capability_bank_index": cap.table_index,
             "secondary_profiles": summaries, "profiles": summaries,
@@ -2340,6 +1774,7 @@ def run_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
         meta["files"][supported_path.name] = str(supported_path)
     detail = {
         "loader": loader.name,
+        "evidence": loader.evidence,
         "rom_tables": loader.tables.as_dict(),
         "banks": [b.to_dict() for b in loader.banks],
         "capability_bank": hex(cap.bank_va),
@@ -2358,12 +1793,6 @@ def run_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
         "supported_bands": supported_bands,
         "export": meta,
     }
-    if isinstance(loader, FlatLoader):
-        detail["flat_discovery"] = [
-            {k: (hex(v) if k in ("array_off", "relocation", "array_va") else v)
-             for k, v in f.items()} for f in loader.discovery]
-        detail["rom_profile_table"] = (hex(loader.rom_profile_table_off)
-                                       if loader.rom_profile_table_off else None)
     if isinstance(loader, Nr15Loader):
         detail["nr15"] = loader.decoder.projection_info()
     return detail
@@ -2391,12 +1820,7 @@ def run_bank_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
         if set(p.profile for p in decoded) != set(selected):
             raise UniversalError("selected secondary profiles did not pass structural validation")
         combos = dedup_exact(c for p in decoded for c in _secondary_combos(p))
-    if isinstance(loader, FlatLoader):
-        _, lte_profiles = loader.lte_tables(cap, rep)
-    else:
-        lte_profiles = getattr(loader, "lte_rows_by_bank", {}).get(bank.table_index)
-        if lte_profiles is None:
-            lte_profiles = scan_lte_rows_bank(bank, loader.tables, rep)
+    lte_profiles = loader.lte_rows(bank)
     lte_profiles = {p: rows for p, rows in lte_profiles.items() if p in selected}
     lte = dedup_exact(c for rows in lte_profiles.values() for c in rows)
     formats = set(args.export_formats)
@@ -2409,7 +1833,8 @@ def run_bank_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
             if effective else {"files": {}, "selected_formats": []})
     meta["skipped_formats"] = sorted(formats - effective)
     counts = {**gui_family_counts(combos), "lte": len(lte)}
-    return {"loader": loader.name, "banks": [b.to_dict() for b in loader.banks],
+    return {"loader": loader.name, "evidence": loader.evidence,
+            "banks": [b.to_dict() for b in loader.banks],
             "selected_bank_index": bank.table_index, "bank_only": True,
             "capability_bank_index": cap.table_index, "capability_bank": hex(cap.bank_va),
             "profiles": profiles, "gui_counts": counts,
@@ -2421,13 +1846,10 @@ def run_bank_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
 
 
 def select_loader(args, rom: bytes, hdr_or_drdi: bytes, rep: Reporter, *, drdi_data=None):
-    """Choose a container loader and record *why*.
-
-    Unknown-family diagnosis is only as good as this record, so every attempt
-    and every rejection reason is kept, including the ones that were skipped.
-    """
+    """Choose a container loader and record why, including every rejection."""
     attempts = []
-    want = args.loader
+    # "flat" images turned out to use the same mount table as the grid ones.
+    want = "grid" if args.loader == "flat" else args.loader
 
     if drdi_data is not None or args.drdi_data or want == "tensor":
         if drdi_data is None and not args.drdi_data:
@@ -2440,8 +1862,7 @@ def select_loader(args, rom: bytes, hdr_or_drdi: bytes, rep: Reporter, *, drdi_d
         return TensorCdfLoader(rom, hdr_or_drdi, data, rep), attempts, data
 
     drdi = hdr_or_drdi
-    if want == "nr15" or (want == "auto" and
-                          (Nr15Loader.probe(rom, drdi) or b"MOLY.NR15." in rom)):
+    if want == "nr15" or (want == "auto" and Nr15Loader.probe(rom, drdi)):
         try:
             loader = Nr15Loader(rom, drdi, rep)
             attempts.append({"loader": "nr15", "accepted": True,
@@ -2449,37 +1870,13 @@ def select_loader(args, rom: bytes, hdr_or_drdi: bytes, rep: Reporter, *, drdi_d
             return loader, attempts, None
         except UniversalError as e:
             attempts.append({"loader": "nr15", "accepted": False, "reason": str(e)})
-            if want == "nr15":
-                raise
-    if want in ("auto", "grid"):
-        hits = GridLoader.descriptor_hits(rom, drdi)
-        score = GridLoader._dense_score(hits)
-        try:
-            loader = GridLoader(rom, drdi, rep, descriptor_hits=hits)
-            loader.capability_bank()
-            attempts.append({"loader": "grid", "accepted": True,
-                             "evidence": "descriptor dense-run score %d, capability bank proved" % score})
-            return loader, attempts, None
-        except UniversalError as e:
-            attempts.append({"loader": "grid", "accepted": False,
-                             "evidence": "dense-run score %d" % score, "reason": str(e)})
-            if want == "grid":
-                raise
-    if want in ("auto", "flat"):
-        runs = FlatLoader.probe(rom, drdi)
-        try:
-            loader = FlatLoader(rom, drdi, rep)
-            attempts.append({"loader": "flat", "accepted": True,
-                             "evidence": "%d runtime pointer runs, %d relocations proved by grammar"
-                                         % (runs, len(loader.discovery))})
-            return loader, attempts, None
-        except UniversalError as e:
-            attempts.append({"loader": "flat", "accepted": False,
-                             "evidence": "%d runtime pointer runs" % runs, "reason": str(e)})
-            if want == "flat":
-                raise
-    raise UniversalError("no container loader accepted this image; attempts: "
-                         + json.dumps(attempts))
+            raise UniversalError("NR15-generation image refused: " + str(e)) from e
+    loader = GridLoader(rom, drdi, rep)
+    loader.capability_bank()
+    attempts.append({"loader": "grid", "accepted": True,
+                     "evidence": "md1rom mount table at %#x and candidate roots at %s"
+                                 % (loader.descriptor_table_off, loader.evidence["candidates"]["rom_offset"])})
+    return loader, attempts, None
 
 
 def make_report_base(args, rom, drdi, rep):

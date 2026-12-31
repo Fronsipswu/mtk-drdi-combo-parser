@@ -348,7 +348,7 @@ class MtkBackend:
                 args, parts.rom, parts.drdi, reporter, drdi_data=parts.drdi_data)
             if record.details.get("bank_only"):
                 bank = next(b for b in active.banks if b.table_index == record.capability_bank_index)
-                lte_profiles = UNIVERSAL.scan_lte_rows_bank(bank, active.tables, reporter)
+                lte_profiles = active.lte_rows(bank)
                 if bank.table_index == active.capability_bank().table_index:
                     _, _, nr_profiles, _, _, _, _, _ = UNIVERSAL.extract_capability(active, "all", reporter)
                 elif bank.table_index == 8:
@@ -556,7 +556,7 @@ class MtkParserGUI:
         self.import_folder_button = ttk.Button(top, text="Import parts folder", command=self.choose_folder)
         self.import_folder_button.pack(side="left", padx=(self.s(8), 0))
         ttk.Label(top, text="Container loader").pack(side="left", padx=(self.s(16), self.s(6)))
-        ttk.Combobox(top, textvariable=self.loader_var, values=("auto", "nr15", "grid", "tensor", "flat"),
+        ttk.Combobox(top, textvariable=self.loader_var, values=("auto", "nr15", "grid", "tensor"),
                      width=9, state="readonly").pack(side="left")
         self.clear_button = ttk.Button(top, text="Clear imports", state="disabled", command=self.clear)
         self.clear_button.pack(side="right")
@@ -937,8 +937,16 @@ def cli_main(argv=None) -> int:
         report = MtkBackend.extract_and_export(record, args.out, device=args.device, loader=args.loader,
                                                extraction_profile=parse_profile(args.profile),
                                                export_formats=parse_export_formats(args.formats.split(",")))
-        print(json.dumps({"status": "ok", "loader": report["loader"],
+        # "incomplete" means something was found but not all of it could be read:
+        # the exported rows are good, their absence proves nothing.
+        complete = (report["union"]["complete"]
+                    and all(item["status"] != "missing" for item in report["evidence"].values()))
+        print(json.dumps({"status": "ok" if complete else "incomplete", "loader": report["loader"],
                           "counts": {**report["union"]["kinds"], "lte": report["lte_union_exact_rows"]},
+                          "evidence": {stage: item["status"] for stage, item in report["evidence"].items()},
+                          "unresolved_profiles": report["union"]["unresolved_profiles"],
+                          "warnings": [i["message"] for i in report["validation"]["issues"]
+                                       if i["level"] != "info"],
                           "out": str(args.out)}, indent=2))
         return 0
     except (BackendError, OSError, ValueError) as exc:
