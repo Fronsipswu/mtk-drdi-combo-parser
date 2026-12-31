@@ -11,6 +11,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
+from mtk_bcs import label
+
 
 # Cap for user-dragged column widths (in characters) so a drag cannot run away.
 MAX_COLS_CHARS = 300
@@ -165,8 +167,9 @@ def _nr_columns(dl, ul, prefix=""):
 def build_tables(lte_rows, nr_rows):
     """Project cached MTK features using Qualcomm headers and cell conventions.
 
-    No LTE BW/SCS/UL MIMO, QAM, BCS or UL TX Switch columns: these are not
-    extracted from the normalized capability banks. Exact feature variants
+    No LTE BW/SCS/UL MIMO, QAM or UL TX Switch columns: these are not
+    extracted from the normalized capability banks. BCS is the stored mask;
+    newer modems adjust the NR one (mtk_bcs.py). Exact feature variants
     remain separate; band reordering is presentation-only.
     """
     tables = {family: [] for family in FAMILIES}
@@ -182,7 +185,7 @@ def build_tables(lte_rows, nr_rows):
             lte_mimo = _values(m for c in lte_dl for m in c.dl_mimo)
             if family == "LTE":
                 row = {"LTE DL": _bands(lte_dl), "MIMO DL": lte_mimo,
-                       "LTE UL": _bands(lte_ul, ul=True)}
+                       "LTE UL": _bands(lte_ul, ul=True), "BCS": label(combo.lte_bcs)}
             elif family == "EN-DC":
                 features = _nr_columns(nr_dl, nr_ul, "NR ")
                 row = {
@@ -194,6 +197,7 @@ def build_tables(lte_rows, nr_rows):
                     "NR MIMO UL": features["NR MIMO UL"],
                     "NR SCS UL (kHz)": features["NR SCS UL (kHz)"],
                     "NR BW UL (MHz)": features["NR BW UL (MHz)"],
+                    "LTE BCS": label(combo.lte_bcs), "NR BCS (stored)": label(combo.nr_bcs),
                 }
             elif family == "NRDC":
                 row = {}
@@ -216,6 +220,8 @@ def build_tables(lte_rows, nr_rows):
                 row.update((name, value) for name, value in features.items() if " DL" in name)
                 row["NR UL"] = _bands(nr_ul, ul=True)
                 row.update((name, value) for name, value in features.items() if " UL" in name)
+            if not combo.lte:
+                row["BCS (stored)"] = label(combo.nr_bcs)
             tables[family].append(row)
     return tables
 

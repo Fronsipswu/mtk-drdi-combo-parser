@@ -225,7 +225,8 @@ class _Decoder:
                                    "ccs": ccs})
                 if cursor != (nv + 1) * nr["units"]:
                     return None
-                combos.append({"lte": out_lte, "nr": out_nr})
+                combos.append({"lte": out_lte, "nr": out_nr, "nr_bcs": candidate["meta0"] >> 16,
+                               "lte_bcs": candidate["meta0"] & 0xFFFF if lte else None})
         return combos, single_fr2
 
     def decode(self):

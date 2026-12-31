@@ -59,6 +59,8 @@ class LteComponent:
 class Combo:
     lte: list[LteComponent] = field(default_factory=list)
     nr: list[NrComponent] = field(default_factory=list)
+    lte_bcs: int | None = None     # stored BCS mask of the LTE part, bit n = BCS n
+    nr_bcs: int | None = None      # stored BCS mask of the NR part; see mtk_bcs.advertised
 
     @property
     def kind(self) -> str:
@@ -531,7 +533,7 @@ def write_b0cd_v41(lte_combos, destination, device: str) -> dict:
         "# Headerless 0xB0CD v41 LTE capability payloads.",
         f"# Device: {device}",
         "# Derived from MediaTek DRDI, not captured Qualcomm DIAG data.",
-        "# MTK supplies band/class/DL-MIMO; BCS is omitted. UL MIMO is one layer per UL CC and UL-QAM is 0 (unknown).",
+        "# MTK supplies band/class/DL-MIMO; BCS is omitted (see the BCS export). UL MIMO is one layer per UL CC and UL-QAM is 0 (unknown).",
         f"# records={result.records}; packets={len(result.packets)}; sha256={result.sha256}",
         "",
     ]

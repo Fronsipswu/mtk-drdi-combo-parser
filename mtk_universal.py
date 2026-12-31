@@ -13,7 +13,7 @@ import struct
 import sys
 import traceback
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace, field
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -49,12 +49,13 @@ def _import_shared():
 
 export, SHARED = _import_shared()
 
+import mtk_bcs
 import mtk_roots
 from mtk_export import write_b0cd_v41
 from mtk_tensor_secondary import decode_tensor_secondary
 from mtk_trace import write_trace
 
-VERSION = "0.7-roots"
+VERSION = "0.8-bcs"
 
 U32 = struct.Struct("<I")
 D16 = struct.Struct("<IIII")
@@ -1199,16 +1200,22 @@ def decode_profile_combos(p: GrammarParser, s: ProfileState) -> list[export.Comb
                     nr_comps.append(export.NrComponent(band,dl,ul_norm,ccs))
                 if cur != (var+1)*d.units: raise UniversalError("NR cursor exhaustion failed")
                 if any(balance.values()): raise UniversalError(f"UL class/feature mismatch on {dict(balance)}")
-            out.append(export.Combo(lte_comps,nr_comps))
+            out.append(export.Combo(lte_comps,nr_comps,
+                                    cand.meta0&0xFFFF if cand.lte else None,
+                                    cand.meta0>>16 if cand.nr else None))
     return out
 
 
 def dedup_exact(combos: Iterable[export.Combo]) -> list[export.Combo]:
-    seen=set(); out=[]
+    """Drop exact repeats. Equal rows only differ in BCS between profiles, so a
+    union of profiles gets the union of their BCS masks."""
+    seen={}
     for cb in combos:
-        k=combo_key(cb)
-        if k not in seen: seen.add(k); out.append(cb)
-    return out
+        k=combo_key(cb); old=seen.setdefault(k,cb)
+        both=(mtk_bcs.merged(old.lte_bcs,cb.lte_bcs),mtk_bcs.merged(old.nr_bcs,cb.nr_bcs))
+        if both!=(old.lte_bcs,old.nr_bcs):
+            seen[k]=replace(old,lte_bcs=both[0],nr_bcs=both[1])   # never edit a row another profile holds
+    return list(seen.values())
 
 
 # LTE row tables
@@ -1217,7 +1224,7 @@ class LteRow:
     off:int; combo:export.Combo; layout:str = "legacy32"
 
 
-def parse_lte_fields(im: Image, c0_off: int, tables: RomTables) -> Optional[export.Combo]:
+def parse_lte_fields(im: Image, c0_off: int, bcs_off: int, tables: RomTables) -> Optional[export.Combo]:
     """Validate one LTE CA row starting at the absolute offset of its count field.
 
     Two packagings of the same six fields are proven in the corpus:
@@ -1226,7 +1233,8 @@ def parse_lte_fields(im: Image, c0_off: int, tables: RomTables) -> Optional[expo
       MD800 legacy  pointer array -> row object, c0 at (va - relocation) + 4
 
     Only the framing differs, so the invariant work lives here and the two
-    scanners below merely supply the address of the count field.
+    scanners below merely supply the address of the count field and of the
+    u16 BCS mask that starts the row object.
     """
     if c0_off < im.source_offset or c0_off + 24 > im.end_source: return None
     c0,p0,c1,p1,c2,p2 = struct.unpack_from("<6I", im.drdi, c0_off)
@@ -1251,13 +1259,13 @@ def parse_lte_fields(im: Image, c0_off: int, tables: RomTables) -> Optional[expo
         mmap={2:2,3:4,4:8}
         comps.append(export.LteComponent(band,dl,ul,[mmap[x] for x in sl]))
     if cur!=c1:return None
-    return export.Combo(comps,[])
+    return export.Combo(comps,[],u16(im.drdi,bcs_off))
 
 
 def parse_lte_row(im: Image, off: int, tables: RomTables) -> Optional[LteRow]:
     """Modern contiguous 32-byte row: flags, sub, then the six shared fields."""
     if off < im.source_offset or off + 32 > im.end_source: return None
-    cb = parse_lte_fields(im, off + 8, tables)
+    cb = parse_lte_fields(im, off + 8, off, tables)
     return None if cb is None else LteRow(off, cb)
 
 
@@ -1310,13 +1318,14 @@ def parse_lte_row36(im: Image, off: int, tables: RomTables) -> Optional[LteRow]:
         comps.append(export.LteComponent(band,dl,ul,[mmap[x] for x in sl]))
     if cur != c1:
         return None
+    # BCS is probably the low half of flags, as in legacy32, but no image with this layout was available to check.
     return LteRow(off, export.Combo(comps,[]), "extended36")
 
 
 # Where the component count sits inside an LTE CA row object. The row's address
 # comes from the firmware's pointer list, so this is the only thing left to tell.
 LTE_LAYOUTS = {
-    "count_at_4": lambda im, off, t: parse_lte_fields(im, off + 4, t),
+    "count_at_4": lambda im, off, t: parse_lte_fields(im, off + 4, off, t),
     "legacy32": lambda im, off, t: (r := parse_lte_row(im, off, t)) and r.combo,
     "extended36": lambda im, off, t: (r := parse_lte_row36(im, off, t)) and r.combo,
 }
@@ -1481,7 +1490,7 @@ def _secondary_combos(profile) -> list[export.Combo]:
                 [export.NrCC(int(cc["scs_khz"]), int(cc["dl_mimo"]),
                              cc.get("dl_bw_mhz"), cc.get("ul_mimo"),
                              cc.get("ul_bw_mhz")) for cc in c.get("ccs", ())]))
-        out.append(export.Combo(lte, nr))
+        out.append(export.Combo(lte, nr, row.get("lte_bcs"), row.get("nr_bcs")))
     return dedup_exact(out)
 
 
@@ -1594,7 +1603,8 @@ def exclude_mimo_subsets(combos):
 
     Compare physical carriers in source order. Unknown/absent values only
     compare with the same unknown/absent pattern; bandwidth, SCS, bands and
-    classes must match. Incomparable vectors are retained.
+    classes must match. Incomparable vectors are retained, and so is a row
+    with a BCS that the stronger one does not have.
     """
     groups = defaultdict(list)
     for combo in combos:
@@ -1605,23 +1615,29 @@ def exclude_mimo_subsets(combos):
                       tuple((cc.scs_khz, cc.dl_bw_mhz, cc.ul_bw_mhz) for cc in c.ccs)) for c in combo.nr),
                tuple(v is None for v in values))
         vector = tuple(v for v in values if v is not None)
-        groups[key].append((vector, combo))
+        groups[key].append((vector, combo.lte_bcs or 0, combo.nr_bcs or 0, combo))
     keep = set()
     for group in groups.values():
         frontier = []
-        for vector, combo in sorted(group, key=lambda item: sum(item[0]), reverse=True):
-            if any(all(a >= b for a, b in zip(other, vector)) for other in frontier):
+        for vector, lte_bcs, nr_bcs, combo in sorted(group, key=lambda item: sum(item[0]), reverse=True):
+            if any(all(a >= b for a, b in zip(other, vector)) and not lte_bcs & ~other_lte and not nr_bcs & ~other_nr
+                   for other, other_lte, other_nr in frontier):
                 continue
-            frontier.append(vector)
+            frontier.append((vector, lte_bcs, nr_bcs))
             keep.add(id(combo))
     return [c for c in combos if id(c) in keep]
 
 
+def bcs_rule(loader: BaseLoader) -> str:
+    """How this modem turns the stored NR BCS into the advertised one."""
+    return mtk_bcs.rule_for(loader.rom, isinstance(loader, Nr15Loader))
+
+
 def export_selected_formats(combos, lte_combos, device: str, out_dir: Path,
-                            stem: str, formats, *, exclude_subsets=False) -> dict:
+                            stem: str, formats, *, exclude_subsets=False, bcs_rule="unknown") -> dict:
     """Write only the GUI-selected renderings from validated normalized rows."""
     selected = frozenset(formats)
-    supported = frozenset(("b0cd", "b826", "cap_prune", "mtk_nr", "mtk_lte"))
+    supported = frozenset(("b0cd", "b826", "cap_prune", "mtk_nr", "mtk_lte", "bcs"))
     unknown = selected.difference(supported)
     if unknown:
         raise UniversalError("unknown GUI export format(s): " + ", ".join(sorted(unknown)))
@@ -1677,6 +1693,10 @@ def export_selected_formats(combos, lte_combos, device: str, out_dir: Path,
             path = out_dir / f"{stem}_{suffix}.txt"
             meta[fmt] = write_trace(rows, path, device, nr=is_nr)
             meta["files"][path.name] = str(path)
+    if "bcs" in selected:
+        path = out_dir / f"{stem}_bcs.csv"
+        meta["bcs"] = mtk_bcs.write_csv(combos, lte_combos, path, bcs_rule)
+        meta["files"][path.name] = str(path)
     return meta
 
 
@@ -1702,13 +1722,14 @@ def run_secondary_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
     lte_union = dedup_exact(x for rows in lte_profiles.values() for x in rows)
     lte_for_selection = dedup_exact(
         x for item in wanted for x in tensor_related_lte(loader, item.profile, lte_profiles))
-    selected_formats = getattr(args, "export_formats", ("b0cd", "b826", "cap_prune"))
+    selected_formats = getattr(args, "export_formats", ("b0cd", "b826", "cap_prune", "bcs"))
     if "cap_prune" in selected_formats:
         render_guard(lte_for_selection, rep)
     args.out.mkdir(parents=True, exist_ok=True)
     meta = export_selected_formats(combos, lte_for_selection, args.device, args.out,
                                    args.stem, selected_formats,
-                                   exclude_subsets=getattr(args, "exclude_mimo_subsets", False))
+                                   exclude_subsets=getattr(args, "exclude_mimo_subsets", False),
+                                   bcs_rule=bcs_rule(loader))
     supported_bands = annotate_band_participation(
         discover_supported_bands(loader, cap, lte_bank, rep), combos, lte_union)
     supported_path = write_supported_bands(supported_bands, args.out, args.stem)
@@ -1757,7 +1778,7 @@ def run_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
         return run_secondary_extraction(loader, args, rep)
     cap, states, per_profile, union, lte_bank, lte_profiles, lte_union, unresolved = \
         extract_capability(loader, args.profile, rep)
-    selected_formats = getattr(args, "export_formats", ("b0cd", "b826", "cap_prune"))
+    selected_formats = getattr(args, "export_formats", ("b0cd", "b826", "cap_prune", "bcs"))
     # The class-letter renderer is used only by LTE cap-prune. A B0CD-only or
     # B826-only export must not be rejected because an unrelated NR class has
     # no cap-prune spelling.
@@ -1766,7 +1787,8 @@ def run_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
     args.out.mkdir(parents=True, exist_ok=True)
     meta = export_selected_formats(union, lte_union, args.device, args.out,
                                    args.stem, selected_formats,
-                                   exclude_subsets=getattr(args, "exclude_mimo_subsets", False))
+                                   exclude_subsets=getattr(args, "exclude_mimo_subsets", False),
+                                   bcs_rule=bcs_rule(loader))
     supported_bands = annotate_band_participation(
         discover_supported_bands(loader, cap, lte_bank, rep), union, lte_union)
     supported_path = write_supported_bands(supported_bands, args.out, args.stem)
@@ -1824,12 +1846,13 @@ def run_bank_extraction(loader: BaseLoader, args, rep: Reporter) -> dict:
     lte_profiles = {p: rows for p, rows in lte_profiles.items() if p in selected}
     lte = dedup_exact(c for rows in lte_profiles.values() for c in rows)
     formats = set(args.export_formats)
-    effective = formats & ({"b826", "mtk_nr"} if combos else set())
-    effective |= formats & ({"b0cd", "cap_prune", "mtk_lte"} if lte else set())
+    effective = formats & ({"b826", "mtk_nr", "bcs"} if combos else set())
+    effective |= formats & ({"b0cd", "cap_prune", "mtk_lte", "bcs"} if lte else set())
     if "cap_prune" in effective:
         render_guard(lte, rep)
     meta = (export_selected_formats(combos, lte, args.device, args.out, args.stem, effective,
-                                    exclude_subsets=getattr(args, "exclude_mimo_subsets", False))
+                                    exclude_subsets=getattr(args, "exclude_mimo_subsets", False),
+                                   bcs_rule=bcs_rule(loader))
             if effective else {"files": {}, "selected_formats": []})
     meta["skipped_formats"] = sorted(formats - effective)
     counts = {**gui_family_counts(combos), "lte": len(lte)}

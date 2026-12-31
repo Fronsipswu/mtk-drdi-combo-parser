@@ -73,7 +73,7 @@ def parse_profile_list(value: str) -> list[int]:
     return numbers
 
 
-EXPORT_FORMATS = ("b0cd", "b826", "cap_prune", "mtk_nr", "mtk_lte")
+EXPORT_FORMATS = ("b0cd", "b826", "cap_prune", "mtk_nr", "mtk_lte", "bcs")
 
 
 def parse_export_formats(values: Iterable[str]) -> frozenset[str]:
@@ -594,6 +594,7 @@ class MtkParserGUI:
                            ("b826", "0xB826 v21 (NR / EN-DC)"),
                            ("mtk_nr", "MTK NR Trace Log"),
                            ("mtk_lte", "MTK LTE CA_COMB_INFO"),
+                           ("bcs", "BCS table (CSV)"),
                            # ("cap_prune", "Exact-MIMO LTE cap-prune"),
                            )):
             ttk.Checkbutton(formats, text=label, variable=self.format_vars[key]).grid(
@@ -922,7 +923,7 @@ def cli_main(argv=None) -> int:
     ap.add_argument("--loader", default="auto", choices=("auto", "nr15", "grid", "tensor", "flat"))
     ap.add_argument("--profile", default="all")
     ap.add_argument("--formats", default=",".join(EXPORT_FORMATS),
-                    help="comma-separated: b0cd,b826,mtk_nr,mtk_lte,cap_prune")
+                    help="comma-separated: b0cd,b826,mtk_nr,mtk_lte,cap_prune,bcs")
     args = ap.parse_args(argv)
     if args.source is None:
         MtkParserGUI().run(); return 0

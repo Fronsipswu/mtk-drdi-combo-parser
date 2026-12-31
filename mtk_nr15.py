@@ -627,7 +627,7 @@ class Nr15Decoder:
             weight = tables.lte_weights[dl]
             comps.append(self.u.export.LteComponent(band, dl, ul,
                          [{2: 2, 3: 4, 4: 8}[status]] * weight))
-        return self.u.export.Combo(comps, [])
+        return self.u.export.Combo(comps, [], flags & 0xFFFF)
 
     def lte_single(self, im, va):
         off = im.resolve(va, 2)
@@ -808,7 +808,10 @@ class Nr15Decoder:
                     lte.append(u.export.LteComponent(band, dl, ul,
                                [u.DL_MIMO[x[1]] for x in cand.lte.fsc[cur:cur+n]]))
                     cur += n
-            out.extend(self.nr_variants(lte, cand.nr))
+            for combo in self.nr_variants(lte, cand.nr):
+                combo.lte_bcs = cand.meta0 & 0xFFFF if cand.lte else None
+                combo.nr_bcs = cand.meta0 >> 16
+                out.append(combo)
         return u.dedup_exact(out)
 
     def nr_limits(self, records):

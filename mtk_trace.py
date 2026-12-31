@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 
+from mtk_bcs import capture_word, merged
+
 
 class TraceError(ValueError):
     pass
@@ -121,7 +123,7 @@ def render_nr_trace(combos, device):
 def render_lte_log(combos, device):
     """CA_COMB_INFO importer supports one 2/4-layer value per component."""
     records = []
-    seen = set()
+    seen = {}
     mixed = 0
     for combo in combos:
         if combo.nr or not combo.lte:
@@ -138,14 +140,15 @@ def render_lte_log(combos, device):
             row.append((c.band, c.ul_class, c.dl_class, min(c.dl_mimo)))
         key = tuple(row)
         if key not in seen:
-            seen.add(key)
             records.append(row)
+        # Rows that become equal at the minimum MIMO support every BCS of the rows they came from.
+        seen[key] = merged(seen.get(key), combo.lte_bcs)
     lines = _header(device) + [
-        "# BCS unknown: zero placeholders are required by ImportMTKLte; no BCS support is asserted.",
+        "# BCS is the mask stored in the firmware row, written as a modem log shows it (top bit = BCS0).",
         "# Mixed per-carrier DL MIMO is projected to the minimum per logical component.",
         "MSG_ID_ERRC_RCM_UE_PRE_CA_COMB_INFO",
         f"bandwidth_comb_set = Array[{len(records)}]"]
-    lines.extend(f"bandwidth_comb_set[{i}] = 0x0" for i in range(len(records)))
+    lines.extend(f"bandwidth_comb_set[{i}] = {capture_word(seen[tuple(row)])}" for i, row in enumerate(records))
     for idx, row in enumerate(records):
         lines.extend((f"band_comb[{idx}]", f"band_param_num = {len(row)}", f"band_param = Array[{len(row)}]"))
         for i, (band, ul, dl, mimo) in enumerate(row):
@@ -153,7 +156,7 @@ def render_lte_log(combos, device):
         lines.append(f"band_mimo = Array[{len(row)}]")
         for i, (_, _, _, mimo) in enumerate(row):
             lines.extend((f"band_mimo[{i}]", f"mimo = ERRC_CAPA_CA_MIMO_CAPA_{_layer(mimo)}"))
-    return "\n".join(lines) + "\n", {"records": len(records), "bcs": "unknown; zero placeholder",
+    return "\n".join(lines) + "\n", {"records": len(records), "bcs": "stored mask, BCS0 = top bit",
         "mimo_projection": "minimum per logical component", "mixed_mimo_components_projected": mixed}
 
 
